@@ -1,0 +1,141 @@
+name: release-spike
+on:
+  push:
+    branches: [spike/release-pipeline]
+permissions: {}
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: jdx/mise-action@v5.5.0
+        with:
+          cache: false
+          mise_toml: |
+            [tools]
+            crane = "0.22.1"
+            kind = "0.33.0"
+            kubectl = "1.37.3"
+            trivy = "0.75.0"
+            jq = "1.8.2"
+      - name: Environment
+        run: |
+          uname -m; bash --version | head -1; gh --version
+          docker version --format '{{.Server.Version}} {{.Server.Arch}}'
+          docker info --format '{{.Driver}} {{.DriverStatus}}'
+      - name: Registry, builder, images
+        run: |
+          set -euo pipefail
+          docker run -d --rm -p 127.0.0.1:5001:5000 --name reg mirror.gcr.io/library/registry:2
+          docker buildx create --name spike --driver docker-container \
+            --driver-opt network=host,image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          mkdir ctx
+          printf 'FROM mirror.gcr.io/library/busybox:1.37\nARG N\nLABEL org.opencontainers.image.source=spike\nRUN echo $N > /n\nCMD ["sleep","3600"]\n' > ctx/Dockerfile
+          for n in p1 p2 p3; do
+            docker buildx build --builder spike --platform linux/amd64 --sbom=true --provenance=mode=max \
+              --label org.opencontainers.image.revision=rev-$n --build-arg N=$n --push -t 127.0.0.1:5001/$n:abc ctx
+          done
+      - name: Retag and labels
+        run: |
+          set -euo pipefail
+          D=$(crane digest 127.0.0.1:5001/p1:abc)
+          crane tag 127.0.0.1:5001/p1@$D 0.0.1
+          crane tag 127.0.0.1:5001/p1@$D 0.0.1
+          echo "RESULT retag expected=$D got=$(crane digest 127.0.0.1:5001/p1:0.0.1)"
+          crane manifest 127.0.0.1:5001/p1:0.0.1 | sha256sum
+          crane manifest 127.0.0.1:5001/p1:0.0.1 | jq -c '[.manifests[]|{platform,ref:.annotations["vnd.docker.reference.type"]}]'
+          echo "RESULT labels $(crane config --platform linux/amd64 127.0.0.1:5001/p1@$D | jq -c .config.Labels)"
+          set +e
+          crane digest 127.0.0.1:5001/p1:nope; echo "RESULT missing-tag exit=$?"
+          crane digest 127.0.0.1:5001/nosuch:nope; echo "RESULT missing-repo exit=$?"
+      - name: Scan a remote digest
+        run: |
+          D=$(crane digest 127.0.0.1:5001/p1:abc)
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 \
+            --format json --output report.json 127.0.0.1:5001/p1@$D
+          echo "RESULT trivy exit=$? artifact=$(jq -c '{ArtifactName,ArtifactID,m:.Metadata.RepoDigests}' report.json)"
+      - name: Cluster
+        run: kind create cluster --name spike --wait 180s
+      - name: Load path 1 - docker pull by digest, tag two names, kind load docker-image
+        continue-on-error: true
+        run: |
+          set -euxo pipefail
+          D=$(crane digest 127.0.0.1:5001/p1:abc)
+          docker pull --platform linux/amd64 127.0.0.1:5001/p1@$D
+          docker tag 127.0.0.1:5001/p1@$D ghcr.io/spike-org/p1:0.0.1
+          docker tag 127.0.0.1:5001/p1@$D p1:0.0.1
+          echo "RESULT p1 docker-id $(docker image inspect ghcr.io/spike-org/p1:0.0.1 --format '{{.Id}}')"
+          kind load docker-image ghcr.io/spike-org/p1:0.0.1 p1:0.0.1 --name spike
+          echo "RESULT p1 loaded"
+      - name: Load path 2 - docker save, kind load image-archive
+        continue-on-error: true
+        run: |
+          set -euxo pipefail
+          D=$(crane digest 127.0.0.1:5001/p2:abc)
+          docker pull --platform linux/amd64 127.0.0.1:5001/p2@$D
+          docker tag 127.0.0.1:5001/p2@$D ghcr.io/spike-org/p2:0.0.1
+          docker save ghcr.io/spike-org/p2:0.0.1 -o p2.tar
+          kind load image-archive p2.tar --name spike
+          echo "RESULT p2 loaded"
+      - name: Load path 3 - crane pull tarball, kind load image-archive
+        continue-on-error: true
+        run: |
+          set -euxo pipefail
+          crane pull --platform linux/amd64 --format=tarball 127.0.0.1:5001/p3:abc p3.tar
+          kind load image-archive p3.tar --name spike
+          echo "RESULT p3 loaded"
+      - name: Pods and identities
+        run: |
+          set +e -uo pipefail
+          kubectl config current-context
+          kubectl run p1 --image=ghcr.io/spike-org/p1:0.0.1 --image-pull-policy=Never --restart=Never
+          kubectl run p2 --image=ghcr.io/spike-org/p2:0.0.1 --image-pull-policy=Never --restart=Never
+          kubectl run p3 --image=127.0.0.1:5001/p3:abc --image-pull-policy=Never --restart=Never
+          for n in p1 p2 p3; do
+            kubectl wait --for=condition=Ready pod/$n --timeout=60s
+            R=127.0.0.1:5001/$n
+            I=$(crane digest $R:abc)
+            M=$(crane digest --platform linux/amd64 $R:abc)
+            C=$(crane manifest --platform linux/amd64 $R:abc | jq -r .config.digest)
+            echo "RESULT $n index=$I"
+            echo "RESULT $n manifest=$M"
+            echo "RESULT $n config=$C"
+            kubectl get pod $n -o json | jq -c '.status.containerStatuses[]|{image,imageID,state}' | sed "s/^/RESULT $n pod /"
+            ID=$(kubectl get pod $n -o jsonpath='{.status.containerStatuses[0].imageID}')
+            docker exec spike-control-plane crictl inspecti -o json "$ID" | jq -c '.status|{id,repoTags,repoDigests}' | sed "s/^/RESULT $n crictl /"
+          done
+          docker exec spike-control-plane crictl images --digests -o json | jq -c '.images[]|select(any(.repoTags[]?; test("p[123]")))'
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+      OLD: 68e682805e9e47011b800619c4177db855a86d7a
+      SAME: e8ae52f2799520824a06b0a0fc7995fc6b79e875
+    steps:
+      - name: Tag and release authority without the Workflows permission
+        run: |
+          set +e -u
+          try() { local label="$1"; shift; local out rc; out=$("$@" 2>&1); rc=$?; echo "RESULT $label exit=$rc :: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; }
+          try "A release --target OLD (workflows differ)" gh release create spike-a --repo "$R" --target "$OLD" --title spike-a --notes x --prerelease
+          try "B release --target SAME (workflows equal)" gh release create spike-b --repo "$R" --target "$SAME" --title spike-b --notes x --prerelease
+          try "C git/refs tag OLD" gh api -X POST "repos/$R/git/refs" -f ref=refs/tags/spike-c -f sha="$OLD" --jq .ref
+          try "D release --verify-tag on C" gh release create spike-c --repo "$R" --verify-tag --title spike-c --notes x --prerelease
+          try "E git/refs tag OLD second" gh api -X POST "repos/$R/git/refs" -f ref=refs/tags/spike-e -f sha="$OLD" --jq .ref
+          for t in spike-a spike-b spike-c spike-e; do
+            gh api "repos/$R/commits/$t" --jq '"RESULT ref '$t' -> " + .sha' 2>&1 | cut -c1-200
+          done
+      - name: Clean up
+        if: always()
+        run: |
+          set +e
+          for t in spike-a spike-b spike-c spike-e; do
+            gh release delete "$t" --repo "$R" --yes --cleanup-tag 2>/dev/null
+            gh api -X DELETE "repos/$R/git/refs/tags/$t" 2>/dev/null
+          done
+          gh api "repos/$R/git/matching-refs/tags/spike-" --jq 'length'
