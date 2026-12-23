@@ -32,6 +32,9 @@ workflows:
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'jdx/mise-action@v5.6.0'
+    '.github/workflows/probe-full-profile.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'jdx/mise-action@v5.6.0'
     '.github/workflows/publish-definition-schemas.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/configure-pages@v6.0.0'

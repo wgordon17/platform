@@ -1,0 +1,58 @@
+# This workflow is managed by gh actions-lock.
+
+name: Probe full profile
+
+on:
+  push:
+    branches: [probe/full-profile]
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  kind-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CLUSTER_NAME: platform-probe-${{ github.run_id }}
+      GH_USER: ${{ github.actor }}
+      GH_PAT: ${{ secrets.GITHUB_TOKEN }}
+      PROFILE: full
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.6.0
+
+      - name: Set up project dependencies
+        run: make setup
+
+      - name: Configure Docker Hub mirror
+        run: |
+          set -euo pipefail
+          if [ -s /etc/docker/daemon.json ]; then
+            sudo jq '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + ["https://mirror.gcr.io"] | unique)' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+          else
+            printf '{"registry-mirrors":["https://mirror.gcr.io"]}\n' | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+          fi
+          sudo mv /etc/docker/daemon.json.tmp /etc/docker/daemon.json
+          sudo systemctl restart docker
+
+      - name: Create owned kind cluster
+        run: make cluster-up
+
+      - name: Run kind integration
+        run: make test-integration
+
+      - name: Report runner capacity and pods
+        if: always()
+        run: |
+          free -m
+          df -h /
+          export KUBECONFIG="$PWD/.cache/clusters/$CLUSTER_NAME/kubeconfig"
+          mise exec -- kubectl get pods -A -o wide || true
+          mise exec -- kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp | tail -40 || true
+          cat .cache/integration/exercised-images.tsv || true
