@@ -1,0 +1,101 @@
+# This workflow is managed by gh actions-lock.
+
+name: Probe scan evidence
+
+on:
+  push:
+    branches: [probe/attest-evidence]
+
+permissions: {}
+
+jobs:
+  trivy-db:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.6.0
+        with:
+          version: 2026.12.8
+          cache: false
+      - run: |
+          set -euo pipefail
+          mise exec -- trivy image --config trivy.yaml --download-db-only
+          mise exec -- trivy image --config trivy.yaml --download-java-db-only
+          tar -cf "$RUNNER_TEMP/trivy-db.tar" -C .cache/trivy db java-db
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: trivy-db
+          path: ${{ runner.temp }}/trivy-db.tar
+          retention-days: 1
+
+  probe:
+    needs: trivy-db
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [unified-api, platform-worker]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_build-scan-push.yml
+    with:
+      commit: ${{ github.sha }}
+      dockerfile: images/${{ matrix.name }}/Dockerfile
+      image: ghcr.io/wgordon17/attest-probe-${{ matrix.name }}
+
+  verify:
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read the three statements back
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          status=0
+          for name in unified-api platform-worker; do
+            image=ghcr.io/wgordon17/attest-probe-$name
+            digest=$(docker buildx imagetools inspect "$image:$GITHUB_SHA" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            for type in https://spdx.dev/Document/v2.3 https://cosign.sigstore.dev/attestation/vuln/v1 https://slsa.dev/provenance/v1; do
+              for source in "" --bundle-from-oci; do
+                if gh attestation verify "oci://$image@$digest" --repo "$GITHUB_REPOSITORY" --predicate-type "$type" $source >/dev/null; then
+                  echo "PROBE ok $name $type ${source:-github-api}"
+                else
+                  echo "PROBE FAIL $name $type ${source:-github-api}"
+                  status=1
+                fi
+              done
+            done
+          done
+          exit $status
+
+  cleanup:
+    needs: verify
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Delete the probe packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for name in unified-api platform-worker; do
+            gh api -X DELETE "/users/wgordon17/packages/container/attest-probe-$name" && echo "PROBE deleted $name" || echo "PROBE could not delete $name"
+          done
