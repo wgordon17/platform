@@ -66,11 +66,11 @@ deny "real value visible in the sandbox environment" x b sh -c "env | grep $MARK
 check "real value added on the way out" x b sh -c 'curl -fsS -m 20 -H "Authorization: Bearer $ECHO_TOKEN" https://postman-echo.com/get | grep '"$MARK"
 
 say "## Work inside the sandbox (ms)"
-x a work.sh /sandbox/w 2>&1 | tee -a "$R"
+for r in 1 2 3; do x a work.sh /sandbox/w 2>\&1; done | awk 'NF==2 \&\& $2 ~ /^[0-9]+$/ {if(!($1 in v)) o[++k]=$1; v[$1]=v[$1]" "$2; next} {print} END{for(i=1;i<=k;i++) print o[i] ":" v[o[i]]}' | tee -a "$R"
 say "## Work in a plain container, same node (ms)"
 kubectl run plain --image=docker.io/library/probe-work:1 --overrides='{"spec":{"containers":[{"name":"plain","image":"docker.io/library/probe-work:1","imagePullPolicy":"IfNotPresent","command":["sleep","infinity"],"resources":{"requests":{"cpu":"100m","memory":"256Mi"},"limits":{"cpu":"2","memory":"3Gi"}}}]}}'
 kubectl wait pod/plain --for=condition=Ready --timeout=60s
-kubectl exec plain -- work.sh /tmp/w 2>&1 | tee -a "$R"
+for r in 1 2 3; do kubectl exec plain -- work.sh /tmp/w 2>\&1; done | awk 'NF==2 \&\& $2 ~ /^[0-9]+$/ {if(!($1 in v)) o[++k]=$1; v[$1]=v[$1]" "$2; next} {print} END{for(i=1;i<=k;i++) print o[i] ":" v[o[i]]}' | tee -a "$R"
 kubectl delete pod plain --now
 
 say "## Memory (MiB working set)"
