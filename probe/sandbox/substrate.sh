@@ -103,15 +103,15 @@ check "real value added on the way out" x a sh -c 'curl -sS -m 20 -H "X-Probe: n
 deny "real value visible in the sandbox environment" x a sh -c "env | grep $MARK"
 
 say "## Work inside the sandbox (ms)"
-for r in 1 2 3; do x a work.sh /tmp/w 2>\&1; done | awk 'NF==2 \&\& $2 ~ /^[0-9]+$/ {if(!($1 in v)) o[++k]=$1; v[$1]=v[$1]" "$2; next} {print} END{for(i=1;i<=k;i++) print o[i] ":" v[o[i]]}' | tee -a "$R"
+timed x a work.sh /tmp/w
 say "## Work on the sandbox disk instead of its temporary folder (ms)"
-for r in 1 2 3; do x a work.sh /home/node/w 2>\&1; done | awk 'NF==2 \&\& $2 ~ /^[0-9]+$/ {if(!($1 in v)) o[++k]=$1; v[$1]=v[$1]" "$2; next} {print} END{for(i=1;i<=k;i++) print o[i] ":" v[o[i]]}' | tee -a "$R"
+timed x a work.sh /home/node/w
 say "INFO  worker memory after work, one sandbox (MiB):"
 mem probe | tee -a "$R"
 say "## Work in a plain container, same node (ms)"
 kubectl run plain --image="$D" --overrides="{\"spec\":{\"containers\":[{\"name\":\"plain\",\"image\":\"$D\",\"command\":[\"sleep\",\"infinity\"],\"resources\":{\"requests\":{\"cpu\":\"100m\",\"memory\":\"256Mi\"},\"limits\":{\"cpu\":\"2\",\"memory\":\"3Gi\"}}}]}}"
 kubectl wait pod/plain --for=condition=Ready --timeout=180s
-for r in 1 2 3; do kubectl exec plain -- work.sh /tmp/w 2>\&1; done | awk 'NF==2 \&\& $2 ~ /^[0-9]+$/ {if(!($1 in v)) o[++k]=$1; v[$1]=v[$1]" "$2; next} {print} END{for(i=1;i<=k;i++) print o[i] ":" v[o[i]]}' | tee -a "$R"
+timed kubectl exec plain -- work.sh /tmp/w
 kubectl delete pod plain --now
 
 say "## Pause and wake, with a program running"

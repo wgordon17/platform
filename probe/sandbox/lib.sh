@@ -22,3 +22,8 @@ mem() {
     | select(.attributes.labels["io.kubernetes.pod.namespace"]==$ns)
     | [.attributes.labels["io.kubernetes.pod.name"], .attributes.labels["io.kubernetes.container.name"], (((.memory.workingSetBytes.value // "0")|tonumber)/1048576|floor)] | @tsv'
 }
+# Runs the timed work three times and prints one line per step with all three times.
+timed() {
+  for _ in 1 2 3; do "$@" 2>&1; done \
+    | awk 'NF==2 && $2 ~ /^[0-9]+$/ {if (!($1 in v)) o[++k]=$1; v[$1]=v[$1] " " $2; next} {print} END {for (i=1;i<=k;i++) print o[i] ":" v[o[i]]}' | tee -a "$R"
+}
