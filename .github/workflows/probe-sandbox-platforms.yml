@@ -23,6 +23,9 @@ jobs:
           sudo chmod 666 /dev/kvm || true
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc || true
           free -m; df -h /; nproc; ls -l /dev/kvm || true
+          docker build -q -t check probe/sandbox
+          docker run --rm check work.sh /tmp/w | tee precheck.txt
+          if grep -q FAILED precheck.txt || ! grep -q '^cpu ' precheck.txt; then cp precheck.txt results.txt; exit 1; fi
           case "$TARGET" in
             openshell) bash probe/sandbox/openshell.sh ;;
             substrate-*) CLASS="${TARGET#substrate-}" bash probe/sandbox/substrate.sh ;;
