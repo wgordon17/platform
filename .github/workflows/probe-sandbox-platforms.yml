@@ -1,0 +1,32 @@
+name: Probe sandbox platforms
+on:
+  push:
+    branches: [probe/sandbox-platforms]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [openshell, substrate-gvisor, substrate-microvm]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run probe
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo chmod 666 /dev/kvm || true
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc || true
+          free -m; df -h /; nproc; ls -l /dev/kvm || true
+          case "$TARGET" in
+            openshell) bash probe/sandbox/openshell.sh ;;
+            substrate-*) CLASS="${TARGET#substrate-}" bash probe/sandbox/substrate.sh ;;
+          esac
+      - name: Results
+        if: always()
+        run: cat results.txt | tee -a "$GITHUB_STEP_SUMMARY" || true
