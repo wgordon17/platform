@@ -19,4 +19,5 @@ RUN set -eux; P=/usr/local/share/probe; mkdir -p $P; \
     mkdir /tmp/n; cd /tmp/n; npm init -y >/dev/null; npm install --cache $P/npm-cache typescript@5.9 eslint@9 webpack@5; \
     cp package.json package-lock.json $P/; rm -rf /tmp/f /tmp/v /tmp/n; chmod 755 /usr/local/bin/*; chmod -R a+rX $P
 ENV PORT=80
+USER 1000:1000
 CMD ["/usr/local/bin/probe-server"]

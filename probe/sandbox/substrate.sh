@@ -105,7 +105,7 @@ deny "real value visible in the sandbox environment" x a sh -c "env | grep $MARK
 say "## Work inside the sandbox (ms)"
 x a work.sh /tmp/w 2>&1 | tee -a "$R"
 say "## Work on the sandbox disk instead of its temporary folder (ms)"
-x a work.sh /root/w 2>&1 | tee -a "$R"
+x a work.sh /home/node/w 2>&1 | tee -a "$R"
 say "INFO  worker memory after work, one sandbox (MiB):"
 mem probe | tee -a "$R"
 say "## Work in a plain container, same node (ms)"
@@ -115,7 +115,7 @@ kubectl exec plain -- work.sh /tmp/w 2>&1 | tee -a "$R"
 kubectl delete pod plain --now
 
 say "## Pause and wake, with a program running"
-x a sh -c 'rm -rf /tmp/w /root/w; echo keep > /root/keep; nohup sh -c "i=0; while true; do i=\$((i+1)); echo \$i > /tmp/count; sleep 0.2; done" >/dev/null 2>&1 & echo $! > /tmp/pid'
+x a sh -c 'rm -rf /tmp/w /home/node/w; echo keep > /home/node/keep; nohup sh -c "i=0; while true; do i=\$((i+1)); echo \$i > /tmp/count; sleep 0.2; done" >/dev/null 2>&1 & echo $! > /tmp/pid'
 sleep 3
 before=$(x a cat /tmp/count); pid=$(x a cat /tmp/pid)
 : > /tmp/sp; : > /tmp/st
@@ -126,7 +126,7 @@ for i in 1 2 3 4 5; do
 done
 say "INFO  pause: $(stats < /tmp/sp)"
 say "INFO  wake to first command: $(stats < /tmp/st)"
-check "files kept" x a grep keep /root/keep
+check "files kept" x a grep keep /home/node/keep
 check "same program still running (pid $pid, counter $before then $(x a cat /tmp/count))" x a kill -0 "$pid"
 kubectl ate suspend actor a -a $A --mode=sync
 sleep 10
@@ -138,13 +138,13 @@ say "## Copy a prepared sandbox"
 check "tag" kubectl ate create tag ready -a $A --actor a
 s=$(ms)
 new b --tag ready >/tmp/o 2>&1 || cat /tmp/o
-check "copy has the files" x b grep keep /root/keep
+check "copy has the files" x b grep keep /home/node/keep
 say "INFO  copy ready after $(( $(ms)-s )) ms (2 s of that is waiting for the proxy)"
 
 say "## Disconnect during a command"
-curl -sS -m 3 -d '{"Command":["sh","-c","sleep 8; echo done > /root/after"]}' "http://127.0.0.1:${PORT[a]}/process" >/dev/null 2>&1
+curl -sS -m 3 -d '{"Command":["sh","-c","sleep 8; echo done > /home/node/after"]}' "http://127.0.0.1:${PORT[a]}/process" >/dev/null 2>&1
 sleep 10
-check "command finished after the client left" x a cat /root/after
+check "command finished after the client left" x a cat /home/node/after
 for i in a b; do kubectl ate delete actor $i -a $A; done
 
 say "## What the platform itself uses (MiB)"
