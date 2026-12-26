@@ -68,9 +68,10 @@ check "real value added on the way out" x b sh -c 'curl -fsS -m 20 -H "Authoriza
 say "## Work inside the sandbox (ms)"
 x a work.sh /sandbox/w 2>&1 | tee -a "$R"
 say "## Work in a plain container, same node (ms)"
-kubectl run plain --image=docker.io/library/probe-work:1 --overrides='{"spec":{"containers":[{"name":"plain","image":"docker.io/library/probe-work:1","imagePullPolicy":"IfNotPresent","command":["sleep","infinity"],"resources":{"limits":{"cpu":"2","memory":"3Gi"}}}]}}'
+kubectl run plain --image=docker.io/library/probe-work:1 --overrides='{"spec":{"containers":[{"name":"plain","image":"docker.io/library/probe-work:1","imagePullPolicy":"IfNotPresent","command":["sleep","infinity"],"resources":{"requests":{"cpu":"100m","memory":"256Mi"},"limits":{"cpu":"2","memory":"3Gi"}}}]}}'
 kubectl wait pod/plain --for=condition=Ready --timeout=60s
 kubectl exec plain -- work.sh /tmp/w 2>&1 | tee -a "$R"
+kubectl delete pod plain --now
 
 say "## Memory (MiB working set)"
 for i in c d e; do new $i; done
@@ -80,7 +81,7 @@ mem openshell | tee -a "$R"
 say "## Stop and start"
 x a sh -c 'rm -rf /sandbox/w; echo keep > /sandbox/keep; nohup sleep 99999 >/dev/null 2>&1 &'
 : > /tmp/st; : > /tmp/sp
-for i in 1 2 3 4 5; do
+for i in $(seq 10); do
   s=$(ms)
   openshell sandbox stop a >/tmp/o 2>&1 || cat /tmp/o
   while x a true >/dev/null 2>&1 && (( $(ms)-s < 90000 )); do sleep 0.3; done
@@ -88,12 +89,20 @@ for i in 1 2 3 4 5; do
   sleep 5; s=$(ms)
   openshell sandbox start a >/tmp/o 2>&1 || cat /tmp/o
   until x a true >/dev/null 2>&1 || (( $(ms)-s > 120000 )); do sleep 0.2; done
+  if ! x a true >/dev/null 2>&1; then
+    say "FAIL  restart $i did not come back"
+    kubectl -n openshell get pods -o wide | tee -a "$R"
+    kubectl -n openshell describe pod default--a | sed -n '/^Conditions/,/^Volumes/p;/^Events/,$p' | tee -a "$R"
+    kubectl describe node | sed -n '/^Allocated/,/^Events/p' | tee -a "$R"
+    kubectl -n openshell logs -l openshell.ai/component=supervisor --tail=40
+    break
+  fi
   echo $(( $(ms)-s )) >> /tmp/st
 done
 say "INFO  stop: $(stats < /tmp/sp)"
 say "INFO  start to first command: $(stats < /tmp/st)"
 check "files kept after stop and start" x a grep keep /sandbox/keep
-deny "background program still running after stop and start" x a pgrep -x sleep -f 'sleep 99999'
+deny "background program still running after stop and start" x a pgrep -f 'sleep 9999[9]'
 check "suspend with memory" openshell sandbox suspend a
 
 say "## Disconnect during a command"

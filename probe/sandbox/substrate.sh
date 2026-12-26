@@ -109,7 +109,7 @@ x a work.sh /home/node/w 2>&1 | tee -a "$R"
 say "INFO  worker memory after work, one sandbox (MiB):"
 mem probe | tee -a "$R"
 say "## Work in a plain container, same node (ms)"
-kubectl run plain --image="$D" --overrides="{\"spec\":{\"containers\":[{\"name\":\"plain\",\"image\":\"$D\",\"command\":[\"sleep\",\"infinity\"],\"resources\":{\"limits\":{\"cpu\":\"2\",\"memory\":\"3Gi\"}}}]}}"
+kubectl run plain --image="$D" --overrides="{\"spec\":{\"containers\":[{\"name\":\"plain\",\"image\":\"$D\",\"command\":[\"sleep\",\"infinity\"],\"resources\":{\"requests\":{\"cpu\":\"100m\",\"memory\":\"256Mi\"},\"limits\":{\"cpu\":\"2\",\"memory\":\"3Gi\"}}}]}}"
 kubectl wait pod/plain --for=condition=Ready --timeout=180s
 kubectl exec plain -- work.sh /tmp/w 2>&1 | tee -a "$R"
 kubectl delete pod plain --now
@@ -119,7 +119,7 @@ x a sh -c 'rm -rf /tmp/w /home/node/w; echo keep > /home/node/keep; nohup sh -c 
 sleep 3
 before=$(x a cat /tmp/count); pid=$(x a cat /tmp/pid)
 : > /tmp/sp; : > /tmp/st
-for i in 1 2 3 4 5; do
+for i in $(seq 10); do
   s=$(ms); kubectl ate suspend actor a -a $A >/tmp/o 2>&1 || cat /tmp/o; echo $(( $(ms)-s )) >> /tmp/sp
   sleep 3
   s=$(ms); x a true >/tmp/o 2>&1 || cat /tmp/o; echo $(( $(ms)-s )) >> /tmp/st
