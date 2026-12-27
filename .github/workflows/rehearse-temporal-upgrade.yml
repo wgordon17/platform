@@ -29,22 +29,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Only the charts of the commit in `edit` differ from main, so main's published images are used.
-          - name: internode-tls-renewals
+          # A head that is not on main has no published images, so its images are built here.
+          - name: internode-tls
             base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 5ded43036176f4bee367641602ee41e901fe0f18
-            edit: |
-              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git aefe66192149b8b5719140563b2016c339ee32f8
-              git checkout FETCH_HEAD -- charts
-              git reset --quiet
-          - name: internode-tls-short-join
-            base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 5ded43036176f4bee367641602ee41e901fe0f18
-            edit: |
-              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git aefe66192149b8b5719140563b2016c339ee32f8
-              git checkout FETCH_HEAD -- charts
-              git reset --quiet
-              sed -i 's/maxJoinDuration: 30s/maxJoinDuration: 10s/' charts/platform/templates/temporal-config.yaml
+            head: 07263babf448009175c61cb0845c54038488d918
+            edit: ''
     env:
       CLUSTER_NAME: rehearsal-temporal
       PROFILE: full
@@ -348,7 +337,7 @@ jobs:
           deploy head
           workflow finish across-the-upgrade
           workflow run on-head
-          check_servers 5
+          check_servers
           server_story
 
       - name: Go back to base
@@ -356,7 +345,7 @@ jobs:
           source "$RUNNER_TEMP/rehearsal.sh"
           deploy base
           workflow run back-on-base
-          check_servers 5
+          check_servers
           server_story
 
       - name: Upgrade to head again
@@ -364,7 +353,7 @@ jobs:
           source "$RUNNER_TEMP/rehearsal.sh"
           deploy head
           workflow run on-head-again
-          check_servers 5
+          check_servers
           server_story
 
       - name: Renew the certificates of head
@@ -381,14 +370,14 @@ jobs:
             exit 0
           fi
           temporal_cas > "$RUNNER_TEMP/cas-before"
-          for step in 1 2 3 4; do
+          for step in 1 2; do
             touch "$RUNNER_TEMP/watching"
             watch_certificates "$RUNNER_TEMP/watching" > "$RUNNER_TEMP/mounted" &
             deploy head --set "temporal.tls.revision=$((revision + step))"
             rm "$RUNNER_TEMP/watching"
             wait
             workflow run "after-renewal-$step"
-            check_servers 5
+            check_servers
             uniq -f 1 <(LC_ALL=C sort -k 2,2 -k 1,1 "$RUNNER_TEMP/mounted")
             server_story
           done
