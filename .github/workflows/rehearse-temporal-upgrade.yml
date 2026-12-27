@@ -39,18 +39,13 @@ jobs:
             base: 5ded43036176f4bee367641602ee41e901fe0f18
             head: 5ded43036176f4bee367641602ee41e901fe0f18
             edit: ''
-          # Do installed Temporal servers accept a change from a rolling restart to Recreate?
-          - name: recreate
+          # Temporal's servers stop before their successors start, and a stand-in for the certificates makes the renewal step
+          # run. Kubernetes refuses `type: Recreate` for the installed Deployments, also with `rollingUpdate: null`.
+          - name: no-surge-and-renewal
             base: 5ded43036176f4bee367641602ee41e901fe0f18
             head: 5ded43036176f4bee367641602ee41e901fe0f18
             edit: |
-              sed -i 's|^  replicas: {{ $.Values.temporal.server.replicaCount }}$|&\n  strategy:\n    type: Recreate|' charts/platform/templates/temporal.yaml
-          # The same with an explicit null, and with a stand-in for the certificates, so that the renewal step runs.
-          - name: recreate-null-and-renewal
-            base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 5ded43036176f4bee367641602ee41e901fe0f18
-            edit: |
-              sed -i 's|^  replicas: {{ $.Values.temporal.server.replicaCount }}$|&\n  strategy:\n    type: Recreate\n    rollingUpdate: null|' charts/platform/templates/temporal.yaml
+              sed -i 's|^  replicas: {{ $.Values.temporal.server.replicaCount }}$|&\n  strategy:\n    type: RollingUpdate\n    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}|' charts/platform/templates/temporal.yaml
               sed -i 's|(dict "checksum/config" $configChecksum)|(dict "checksum/config" $configChecksum "checksum/temporal-tls" (toString .Values.temporal.tls.revision))|' charts/platform/templates/temporal.yaml
               sed -i 's|^temporal:$|&\n  tls: {revision: 1}|' charts/platform/values.yaml
               mise exec -- jq '.properties.temporal.properties.tls = {"type": "object"}' charts/platform/values.schema.json > "$RUNNER_TEMP/schema.json"
@@ -328,18 +323,7 @@ jobs:
           source "$RUNNER_TEMP/rehearsal.sh"
           kube scale deployment/platform-workers --replicas=0
           kube wait --for=delete pod --selector app=workers --timeout=120s
-          # `kubectl scale` now owns the replica count, and Helm's server-side apply would refuse to change it back.
-          # Retried, because the server refuses the object if its status changed in between.
-          for attempt in 1 2 3 4 5; do
-            kube get deployment platform-workers --show-managed-fields -o json > "$RUNNER_TEMP/workers.json"
-            jq -c '.metadata.managedFields[] | [.manager, .operation, .subresource, .fieldsV1["f:spec"]["f:replicas"]]' "$RUNNER_TEMP/workers.json"
-            if jq '.metadata.managedFields |= map(select(.subresource != "scale"))' "$RUNNER_TEMP/workers.json" | kube replace -f -; then break; fi
-            [[ "$attempt" -lt 5 ]] || exit 1
-            sleep 5
-          done
-          kube get deployment platform-workers --show-managed-fields -o json | jq -e '
-            {replicas: .spec.replicas, owners: [.metadata.managedFields[] | select(.fieldsV1["f:spec"]["f:replicas"]) | .manager]}
-            | ., (.replicas == 0 and .owners == [])'
+          # Nobody owns the replica count after `kubectl scale`, so Helm's server-side apply can set it again.
           workflow start across-the-upgrade
 
       - name: Upgrade to head
