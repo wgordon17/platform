@@ -2,5 +2,7 @@
 # What the agent's side may use: project tools and the workspace. Toolkit folders are left out.
 mkdir -p /tmp/agent
 export TMPDIR=/tmp/agent HOME=/tmp/agent
-exec /usr/local/bin/jail -r /usr -r /etc -r /proc -r /opt/toolkits/toolkit-core \
+CA=${SSL_CERT_FILE:+-r $(dirname "$SSL_CERT_FILE")}
+# shellcheck disable=SC2086
+exec /usr/local/bin/jail $CA -r /usr -r /etc -r /proc -r /opt/toolkits/toolkit-core \
   -w /dev/null -w /tmp/agent -w /workspace -- "$@"

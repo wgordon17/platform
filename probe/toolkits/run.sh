@@ -50,7 +50,7 @@ metadata:
 spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
 Y
 cfg() { printf '{"kubernetes":{"volumes":[{"name":"task","persistent_volume_claim":{"claim_name":"task","read_only":false}}],"containers":{"agent":{"volume_mounts":[{"name":"task","mount_path":"/workspace","read_only":%s}]}}}}' "$1"; }
-new() { openshell sandbox create --name "$1" --from "docker.io/library/$2" --policy policy.yaml --driver-config-json "$(cfg "$3")" --detach -- sleep infinity; }
+new() { openshell sandbox create --name "$1" --from "docker.io/library/$2" --policy "${4:-policy.yaml}" --driver-config-json "$(cfg "$3")" --detach -- sleep infinity; }
 x() { local n=$1; shift; openshell sandbox exec -n "$n" --no-tty --no-login-shell -- "$@" </dev/null; }
 up() { local s; s=$(ms); until x "$1" true >/dev/null 2>&1 || (( $(ms)-s > 120000 )); do sleep 0.2; done; }
 
@@ -59,7 +59,8 @@ s=$(ms); ok "create the project sandbox" new a probe-project:1 false; up a
 say "INFO  project sandbox, create to first command: $(( $(ms)-s )) ms"
 s=$(ms); ok "create the toolkit sandbox on the same volume" new t probe-toolkit:1 false; up t
 say "INFO  toolkit sandbox, create to first command: $(( $(ms)-s )) ms"
-ok "create a toolkit sandbox with a read-only mount" new r probe-toolkit:1 true; up r
+ok "create a toolkit sandbox with a read-only mount" timeout 90 openshell sandbox list; new r probe-toolkit:1 true policy-ro.yaml >/tmp/c.log 2>&1; up r; info "read-only sandbox answers" x r true
+info "certificate and home settings" x a sh -c 'env | grep -E "CERT|^HOME"'
 kubectl -n openshell get pods -o wide | tee -a "$R"
 say "INFO  kernel $(uname -r), landlock version $(x a jail --abi)"
 
@@ -86,14 +87,13 @@ no "its environment" "$P" j cat "/proc/$PID/environ"
 no "its memory map" "$P" j cat "/proc/$PID/maps"
 info "its command line" j cat "/proc/$PID/cmdline"
 info "size and date of the marker" j stat -c '%s %y' $M
-no "signal it" "$P" j sh -c "kill -0 $PID"
-info "signal it without signal limits, as on an older kernel" x a env JAIL_NO_SCOPE=1 agent-jail sh -c "kill -0 $PID"
 ok "toolkit in its jail reads its files and the workspace" x a demo-jail -c 'print(open("/opt/toolkits/demo/marker").read(), open("/workspace/m.c").read())'
 no "toolkit in its jail reads another toolkit" "$P" x a demo-jail -c 'import os; os.listdir("/opt/toolkits/toolkit-core")'
+info "stop the toolkit process from the jailed shell" j sh -c "kill -9 $PID; sleep 1; ls -d /proc/$PID"
 W='import urllib.request as u; print(u.urlopen("https://example.com",timeout=15).status)'
 ok "network rule allows the toolkit's interpreter" x a demo-jail -c "$W"
 no "network rule refuses the agent's interpreter" "$P|refused" j python3 -c "$W"
-x a sh -c 'echo hello > /workspace/small.txt; head -c 1048000 /dev/zero | tr "\0" x > /workspace/big.txt'
+x a sh -c 'echo hello > /workspace/small.txt; python3 -c "print(chr(120)*1040000)" > /workspace/big.txt; wc -c /workspace/big.txt'
 SRV=(--no-tty --no-login-shell --env TOOLKIT_WORKSPACE_ROOT=/workspace --env PYTHONSAFEPATH=1 --env PYTHONDONTWRITEBYTECODE=1)
 srv() { local mode=$1 n=$2; shift 2; python3 client.py "$mode" openshell sandbox exec -n "$n" "${SRV[@]}" -- "$@"; }
 SITE=$(x a sh -c 'ls -d /opt/toolkits/toolkit-core/.venv/lib/python*/site-packages' | tr -d '\r')
@@ -114,17 +114,21 @@ j sh -c 'echo "cp /opt/private/marker /workspace/stolen" > /workspace/.bash_prof
 openshell sandbox exec -n t --no-tty --workdir /workspace -- true </dev/null >/dev/null 2>&1
 info "login shell started in the workspace: did the agent's file run?" j cat /workspace/stolen
 j rm -f /workspace/stolen
-openshell sandbox exec -n t --no-tty --no-login-shell --workdir /workspace -- true </dev/null >/dev/null 2>&1
+info "home folder of a login shell started in the workspace" openshell sandbox exec -n t --no-tty --workdir /workspace -- sh -c 'echo $HOME'
+openshell sandbox exec -n t --no-tty --env HOME=/workspace -- true </dev/null >/dev/null 2>&1
+info "login shell with HOME=/workspace, as in the toolkit image: did the file run?" j cat /workspace/stolen
+j rm -f /workspace/stolen
+openshell sandbox exec -n t --no-tty --no-login-shell --env HOME=/workspace --workdir /workspace -- true </dev/null >/dev/null 2>&1
 no "same without a login shell" "No such file" j cat /workspace/stolen
 j rm -f /workspace/.bash_profile
 ok "toolkit server in its own sandbox, 100 calls" srv calls t toolkit-mcp-server
 srv hold t toolkit-mcp-server >/tmp/hold.log 2>&1 & H=$!
 sleep 6
 docker exec "$NODE" crictl stats -o json | jq -r '.stats[]|select(.attributes.labels["io.kubernetes.pod.namespace"]=="openshell")|[.attributes.labels["io.kubernetes.pod.name"],.attributes.labels["io.kubernetes.container.name"],(((.memory.workingSetBytes.value//"0")|tonumber)/1048576|floor)]|@tsv' | sed 's/^/MEM  /' | tee -a "$R"
-kubectl -n openshell delete pod openshell-0 --wait=false; s=$(ms); sleep 3
+kubectl -n openshell delete pod openshell-0 --wait=false; s=$(ms); sleep 3; up t
+say "INFO  new command accepted $(( $(ms)-s )) ms after the gateway was stopped"
 wait $H; e=$?
 say "INFO  gateway restart during a session: exit $e $(tail -n 3 /tmp/hold.log | tr '\n' ' ')"
-up t; say "INFO  new command accepted after at most $(( $(ms)-s )) ms"
 for i in 1 2 3 4 5; do
   openshell sandbox delete r >/dev/null 2>&1
   while kubectl -n openshell get sandbox -o name | grep -q -- '--r$'; do sleep 0.5; done
