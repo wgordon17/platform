@@ -1,0 +1,389 @@
+# This workflow is managed by gh actions-lock.
+
+name: Rehearse a Temporal upgrade
+
+# Upgrades a running installation from `base` to `head`, goes back to `base`, and upgrades again.
+# Lives only on the branch rehearsal/temporal of the fork wgordon17/platform.
+#
+# To rehearse a change, edit the list under `matrix.include` and push. Each entry runs on its own runner:
+#   base  full commit id of the installed release
+#   head  full commit id to upgrade to; it must be pushed to this fork or to agent-director/platform
+#   edit  optional shell commands that change the checkout of head before it is deployed
+#
+# base and head must have the same SCHEMA_HEAD, because the migrator refuses a database that is ahead.
+
+on:
+  push:
+    branches: [rehearsal/temporal]
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    name: ${{ matrix.name }}
+    if: github.repository == 'wgordon17/platform'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Must fail in "Upgrade to head": the worker of head looks for Temporal at a name that does not exist.
+          - name: broken-worker-address
+            base: 5ded43036176f4bee367641602ee41e901fe0f18
+            head: 5ded43036176f4bee367641602ee41e901fe0f18
+            edit: |
+              sed -i 's|value: {{ include "platform.temporalAddress" . . quote }}|value: "no-such-temporal.{{ .Release.Namespace }}.svc.cluster.local:7233"|' charts/platform/templates/workers.yaml
+          - name: main-to-main
+            base: 5ded43036176f4bee367641602ee41e901fe0f18
+            head: 5ded43036176f4bee367641602ee41e901fe0f18
+            edit: ''
+          # Do installed Temporal servers accept a change from a rolling restart to Recreate?
+          - name: recreate
+            base: 5ded43036176f4bee367641602ee41e901fe0f18
+            head: 5ded43036176f4bee367641602ee41e901fe0f18
+            edit: |
+              sed -i 's|^  replicas: {{ $.Values.temporal.server.replicaCount }}$|&\n  strategy:\n    type: Recreate|' charts/platform/templates/temporal.yaml
+          # The same with an explicit null, and with a stand-in for the certificates, so that the renewal step runs.
+          - name: recreate-null-and-renewal
+            base: 5ded43036176f4bee367641602ee41e901fe0f18
+            head: 5ded43036176f4bee367641602ee41e901fe0f18
+            edit: |
+              sed -i 's|^  replicas: {{ $.Values.temporal.server.replicaCount }}$|&\n  strategy:\n    type: Recreate\n    rollingUpdate: null|' charts/platform/templates/temporal.yaml
+              sed -i 's|(dict "checksum/config" $configChecksum)|(dict "checksum/config" $configChecksum "checksum/temporal-tls" (toString .Values.temporal.tls.revision))|' charts/platform/templates/temporal.yaml
+              sed -i 's|^temporal:$|&\n  tls: {revision: 1}|' charts/platform/values.yaml
+              mise exec -- jq '.properties.temporal.properties.tls = {"type": "object"}' charts/platform/values.schema.json > "$RUNNER_TEMP/schema.json"
+              mv "$RUNNER_TEMP/schema.json" charts/platform/values.schema.json
+              printf '%s\n' '{{- if .Values.temporal.enabled }}' 'apiVersion: v1' 'kind: Secret' 'metadata:' \
+                '  name: {{ include "platform.temporalFullname" . }}-internode-tls' 'stringData:' \
+                '  ca.crt: "stand-in for CA {{ .Values.temporal.tls.revision }}"' '{{- end }}' > charts/platform/templates/temporal-tls.yaml
+    env:
+      CLUSTER_NAME: rehearsal-temporal
+      PROFILE: full
+      BASE: ${{ matrix.base }}
+      HEAD: ${{ matrix.head }}
+      HEAD_EDIT: ${{ matrix.edit }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ matrix.base }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ matrix.head }}
+          path: head
+          persist-credentials: false
+
+      # Installed by hand: gh actions-lock replaces the commit of a third-party action with its tag.
+      - name: Install mise
+        run: |
+          set -euo pipefail
+          version=v2026.12.9
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 5 --output mise.tar.gz \
+            "https://github.com/jdx/mise/releases/download/$version/mise-$version-linux-x64.tar.gz"
+          echo '3112ee794a9dcd23749df068b95acae96f4fb8380a0469f47aa7b2adcf8fac25  mise.tar.gz' | sha256sum --check
+          mkdir unpacked-mise
+          tar -xzf mise.tar.gz -C unpacked-mise
+          printf '%s\n' "$RUNNER_TEMP/unpacked-mise/mise/bin" >> "$GITHUB_PATH"
+          printf '%s\n' "MISE_TRUSTED_CONFIG_PATHS=$GITHUB_WORKSPACE" MISE_YES=1 >> "$GITHUB_ENV"
+
+      - name: Set up both checkouts
+        env:
+          # Only lifts GitHub's limit for anonymous downloads; it can read this public repository and nothing else.
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          make -C base setup
+          make -C head setup
+
+      - name: Edit head and compare it with base
+        run: |
+          set -euo pipefail
+          cd head
+          if [[ -n "$HEAD_EDIT" ]]; then
+            bash -euo pipefail -c "$HEAD_EDIT"
+            git add --all --intent-to-add
+            git --no-pager diff
+            if git diff --quiet; then echo 'ERROR: the edit changed nothing.' >&2; exit 1; fi
+          fi
+          schema=libs/db/agent_director_db/SCHEMA_HEAD
+          printf 'Schema of base: %s\nSchema of head: %s\n' "$(< "../base/$schema")" "$(< "$schema")"
+          cmp "../base/$schema" "$schema"
+          printf 'Changed between base and head:\n'
+          diff -rq ../base/charts charts || true
+
+      - name: Configure Docker Hub mirror
+        run: |
+          set -euo pipefail
+          if [ -s /etc/docker/daemon.json ]; then
+            sudo jq '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + ["https://mirror.gcr.io"] | unique)' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+          else
+            printf '{"registry-mirrors":["https://mirror.gcr.io"]}\n' | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+          fi
+          sudo mv /etc/docker/daemon.json.tmp /etc/docker/daemon.json
+          sudo systemctl restart docker
+
+      - name: Write the helpers
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/rehearsal.sh" <<'BASH'
+          set -euo pipefail
+          export KUBECONFIG="$GITHUB_WORKSPACE/base/.cache/clusters/$CLUSTER_NAME/kubeconfig"
+
+          kube() { (cd "$GITHUB_WORKSPACE/base" && mise exec -- kubectl --context "kind-$CLUSTER_NAME" --namespace platform "$@"); }
+
+          # Starts and awaits AgentWorkflow: run|start|finish <id>.
+          workflow() {
+            (cd "$GITHUB_WORKSPACE/base" && mise exec -- uv run --locked --no-sync python "$RUNNER_TEMP/workflow.py" "kind-$CLUSTER_NAME" "$@")
+          }
+
+          # Deploys a checkout with its own deploy.sh and its own images: base|head [Helm options].
+          deploy() {
+            local tag="$1" started=$SECONDS
+            shift
+            printf '::group::deploy.sh deploy (%s) %s\n' "$tag" "$*"
+            (cd "$GITHUB_WORKSPACE/$tag" && IMAGE_TAG="$tag" ./tools/scripts/deploy.sh deploy -- "$@")
+            printf '::endgroup::\n'
+            printf 'MEASURE deploy %s %s: %s s\n' "$tag" "$*" "$((SECONDS - started))"
+            kube get pods --selector app=workers -o json | jq -r --arg tag "$tag" '
+              [.items[] | select(.metadata.deletionTimestamp == null) | .spec.containers[0].image]
+              | "Images of the workers: \(join(" "))",
+                if length > 0 and all(.[]; endswith(":" + $tag)) then empty else error("the workers do not run the images of " + $tag) end'
+          }
+
+          # Every Temporal server is ready and has restarted at most twice.
+          check_servers() {
+            kube get pods -o json | jq -r '
+              [.items[]
+               | select(.metadata.deletionTimestamp == null and any(.spec.containers[]; .image | contains("temporalio/server")))
+               | {name: .metadata.name, started: .status.startTime,
+                  ready: all(.status.containerStatuses[]; .ready), restarts: ([.status.containerStatuses[].restartCount] | add)}]
+              | (.[] | "\(.name) started=\(.started) ready=\(.ready) restarts=\(.restarts)"),
+                if length >= 4 and all(.[]; .ready and .restarts <= 2) then "All \(length) Temporal servers are ready, none restarted more than twice."
+                else error("a Temporal server is missing, not ready, or restarted more than twice") end'
+          }
+
+          # One line per certificate Secret of Temporal: its name and its CA.
+          temporal_cas() {
+            kube get secrets -o json | jq -r '
+              .items[] | select(.metadata.name | test("-(internode-tls|frontend-tls|client-[a-z-]+)$")) | select(.data["ca.crt"])
+              | "\(.metadata.name) \(.data["ca.crt"])"' | LC_ALL=C sort
+          }
+          BASH
+
+          cat > "$RUNNER_TEMP/workflow.py" <<'PYTHON'
+          """Runs AgentWorkflow on the deployed workers, through a port-forward to Temporal's frontend."""
+
+          import asyncio
+          import base64
+          import json
+          import re
+          import subprocess
+          import sys
+          from datetime import timedelta
+
+          from temporalio.client import Client, WorkflowExecutionStatus
+          from temporalio.service import TLSConfig
+
+          CONTEXT, COMMAND, WORKFLOW_ID = sys.argv[1:]
+          KUBECTL = ["mise", "exec", "--", "kubectl", "--context", CONTEXT, "--namespace", "platform"]
+
+
+          def get(*arguments: str) -> dict:
+              return json.loads(subprocess.check_output([*KUBECTL, "get", *arguments, "-o", "json"]))
+
+
+          def tls(worker_env: dict[str, str], host: str) -> TLSConfig | bool:
+              """The operator's certificate, once the workers need one too."""
+              if "TEMPORAL_TLS_CA_FILE" not in worker_env:
+                  return False
+              (secret,) = [s for s in get("secrets")["items"] if s["metadata"]["name"].endswith("-client-operator")]
+              data = {key: base64.b64decode(value) for key, value in secret["data"].items()}
+              return TLSConfig(
+                  server_root_ca_cert=data["ca.crt"],
+                  client_cert=data["tls.crt"],
+                  client_private_key=data["tls.key"],
+                  domain=host,
+              )
+
+
+          async def connect(address: str, namespace: str, tls_config: TLSConfig | bool) -> Client:
+              for attempt in range(12):
+                  try:
+                      return await asyncio.wait_for(Client.connect(address, namespace=namespace, tls=tls_config), 10)
+                  except (RuntimeError, TimeoutError) as error:
+                      print(f"attempt {attempt + 1}: {type(error).__name__}: {error}", flush=True)
+                      await asyncio.sleep(5)
+              raise SystemExit("ERROR: Temporal's frontend cannot be reached.")
+
+
+          async def main() -> None:
+              container = get("deployment", "platform-workers")["spec"]["template"]["spec"]["containers"][0]
+              env = {entry["name"]: entry.get("value", "") for entry in container["env"]}
+              host, port = env["TEMPORAL_URL"].rsplit(":", 1)
+              forward = subprocess.Popen(
+                  [*KUBECTL, "port-forward", "--address", "127.0.0.1", f"service/{host.split('.')[0]}", f":{port}"],
+                  stdout=subprocess.PIPE,
+                  text=True,
+              )
+              try:
+                  line = forward.stdout.readline()
+                  match = re.search(r"127\.0\.0\.1:(\d+)", line)
+                  if not match:
+                      raise SystemExit(f"ERROR: no port-forward to Temporal: {line!r}")
+                  client = await connect(f"127.0.0.1:{match[1]}", env["TEMPORAL_NAMESPACE"], tls(env, host))
+                  if COMMAND in ("run", "start"):
+                      await client.start_workflow(
+                          "AgentWorkflow",
+                          {"job_id": WORKFLOW_ID, "workflow_type": "ci_pipeline"},
+                          id=WORKFLOW_ID,
+                          task_queue=env["TEMPORAL_TASK_QUEUE"],
+                          execution_timeout=timedelta(hours=1),
+                      )
+                  handle = client.get_workflow_handle(WORKFLOW_ID)
+                  if COMMAND == "start":
+                      await asyncio.sleep(10)
+                      status = (await handle.describe()).status
+                      if status != WorkflowExecutionStatus.RUNNING:
+                          raise SystemExit(f"ERROR: {WORKFLOW_ID} should wait for a worker, but is {status}.")
+                      print(f"{WORKFLOW_ID} is running and waits for a worker.")
+                      return
+                  result = await asyncio.wait_for(handle.result(), 180)
+                  if result != "quality_analyzed":
+                      raise SystemExit(f"ERROR: {WORKFLOW_ID} returned {result!r}.")
+                  description = await handle.describe()
+                  print(f"{WORKFLOW_ID} completed: started {description.start_time}, closed {description.close_time}.")
+              finally:
+                  forward.terminate()
+                  forward.wait()
+
+
+          asyncio.run(main())
+          PYTHON
+
+      # Main's published images equal a build of the same commit and are pulled without a login.
+      - name: Get the images of both commits
+        run: |
+          set -euo pipefail
+          # Never the login of a runner.
+          export DOCKER_CONFIG="$RUNNER_TEMP/no-login"
+          mkdir -p "$DOCKER_CONFIG"
+          : > "$RUNNER_TEMP/references"
+          for tag in base head; do
+            cd "$GITHUB_WORKSPACE/$tag"
+            commit=$(git rev-parse HEAD)
+            changed=$(git status --porcelain -- . ':!charts')
+            started=$SECONDS
+            mise exec -- uv run --no-project tools/scripts/images.py --format tsv > "$RUNNER_TEMP/images.tsv"
+            while IFS=$'\t' read -r name dockerfile target; do
+              reference="ghcr.io/agent-director/$name"
+              if [[ -z "$changed" ]] && docker pull --quiet "$reference:$commit" < /dev/null; then
+                docker tag "$reference:$commit" "$reference:$tag"
+                docker tag "$reference:$commit" "$name:$tag"
+              else
+                arguments=()
+                if [[ -n "$target" ]]; then arguments=(--target "$target"); fi
+                printf 'Building %s for %s.\n' "$name" "$tag"
+                docker buildx build --quiet --load ${arguments[@]+"${arguments[@]}"} \
+                  -t "$reference:$tag" -t "$name:$tag" -f "$dockerfile" . < /dev/null
+              fi
+              printf '%s\n' "$reference:$tag" "$name:$tag" >> "$RUNNER_TEMP/references"
+            done < "$RUNNER_TEMP/images.tsv"
+            printf 'MEASURE images of %s: %s s\n' "$tag" "$((SECONDS - started))"
+          done
+
+      - name: Create the cluster and load both image sets
+        run: |
+          set -euo pipefail
+          cd base
+          ./tools/scripts/deploy.sh cluster-up
+          # deploy.sh keeps the kubeconfig and the backup key below its own checkout. Both checkouts need the same ones.
+          ln -s "$GITHUB_WORKSPACE/base/.cache/clusters" ../head/.cache/clusters
+          mapfile -t references < "$RUNNER_TEMP/references"
+          mise exec -- kind load docker-image "${references[@]}" --name "$CLUSTER_NAME"
+          df -h /
+
+      - name: Install base
+        run: |
+          source "$RUNNER_TEMP/rehearsal.sh"
+          deploy base
+          workflow run on-base
+          check_servers
+
+      - name: Stop the workers and start a workflow
+        run: |
+          source "$RUNNER_TEMP/rehearsal.sh"
+          kube scale deployment/platform-workers --replicas=0
+          kube wait --for=delete pod --selector app=workers --timeout=120s
+          # `kubectl scale` now owns the replica count, and Helm's server-side apply would refuse to change it back.
+          index=$(kube get deployment platform-workers --show-managed-fields -o json | jq '[.metadata.managedFields[].subresource] | index("scale")')
+          kube patch deployment platform-workers --type=json \
+            -p "[{\"op\":\"test\",\"path\":\"/metadata/managedFields/$index/subresource\",\"value\":\"scale\"},{\"op\":\"remove\",\"path\":\"/metadata/managedFields/$index\"}]"
+          workflow start across-the-upgrade
+
+      - name: Upgrade to head
+        run: |
+          source "$RUNNER_TEMP/rehearsal.sh"
+          deploy head
+          workflow finish across-the-upgrade
+          workflow run on-head
+          check_servers
+
+      - name: Go back to base
+        run: |
+          source "$RUNNER_TEMP/rehearsal.sh"
+          deploy base
+          workflow run back-on-base
+          check_servers
+
+      - name: Upgrade to head again
+        run: |
+          source "$RUNNER_TEMP/rehearsal.sh"
+          deploy head
+          workflow run on-head-again
+          check_servers
+
+      - name: Renew the certificates of head
+        run: |
+          source "$RUNNER_TEMP/rehearsal.sh"
+          cd head
+          revision=$(mise exec -- uv run --locked --no-sync python -c '
+          import yaml
+          values = yaml.safe_load(open("charts/platform/values.yaml"))
+          print((values["temporal"].get("tls") or {}).get("revision", ""))
+          ')
+          if [[ -z "$revision" ]]; then
+            echo 'head has no temporal.tls.revision, so there is nothing to renew.'
+            exit 0
+          fi
+          temporal_cas > "$RUNNER_TEMP/cas-before"
+          deploy head --set "temporal.tls.revision=$((revision + 1))"
+          workflow run after-renewal
+          check_servers
+          temporal_cas > "$RUNNER_TEMP/cas-after"
+          printf 'Certificate Secrets before:\n%s\nafter:\n%s\n' "$(cut -d' ' -f1 "$RUNNER_TEMP/cas-before")" "$(cut -d' ' -f1 "$RUNNER_TEMP/cas-after")"
+          [[ -s "$RUNNER_TEMP/cas-before" ]]
+          cmp <(cut -d' ' -f1 "$RUNNER_TEMP/cas-before") <(cut -d' ' -f1 "$RUNNER_TEMP/cas-after")
+          unchanged=$(LC_ALL=C comm -12 "$RUNNER_TEMP/cas-before" "$RUNNER_TEMP/cas-after" | cut -d' ' -f1)
+          if [[ -n "$unchanged" ]]; then printf 'ERROR: the CA did not change in: %s\n' "$unchanged" >&2; exit 1; fi
+          echo 'Every CA has changed.'
+
+      - name: Show the state of the cluster
+        if: always()
+        run: |
+          source "$RUNNER_TEMP/rehearsal.sh"
+          df -h /
+          free -m
+          kube get deployments,pods,jobs -o wide || true
+          kube get events --field-selector type=Warning --sort-by=.lastTimestamp | tail -40 || true
+          kube logs --selector app=workers --tail=40 || true
+          kube logs --selector app=workers --tail=40 --previous || true
+          for role in frontend history matching worker; do
+            printf '::group::Temporal %s\n' "$role"
+            kube logs --selector "app.kubernetes.io/name=temporal,app.kubernetes.io/component=$role" --tail=60 || true
+            printf '::endgroup::\n'
+          done
