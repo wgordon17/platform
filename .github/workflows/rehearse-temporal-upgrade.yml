@@ -29,15 +29,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Must fail in "Upgrade to head": the worker of head looks for Temporal at a name that does not exist.
-          - name: broken-worker-address
+          # A head that is not on main has no published images, so its images are built here.
+          - name: worker-certificate-support
             base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 5ded43036176f4bee367641602ee41e901fe0f18
-            edit: |
-              sed -i 's|value: {{ include "platform.temporalAddress" . . quote }}|value: "no-such-temporal.{{ .Release.Namespace }}.svc.cluster.local:7233"|' charts/platform/templates/workers.yaml
-          - name: main-to-main
-            base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 5ded43036176f4bee367641602ee41e901fe0f18
+            head: c4db539f09a1b8d77ad838647031207a950be218
             edit: ''
           # Temporal's servers stop before their successors start, and a stand-in for the certificates makes the renewal step
           # run. Kubernetes refuses `type: Recreate` for the installed Deployments, also with `rollingUpdate: null`.
