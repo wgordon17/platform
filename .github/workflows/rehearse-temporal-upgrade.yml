@@ -36,6 +36,7 @@ jobs:
             edit: |
               git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git aefe66192149b8b5719140563b2016c339ee32f8
               git checkout FETCH_HEAD -- charts
+              git reset --quiet
     env:
       CLUSTER_NAME: rehearsal-temporal
       PROFILE: full
