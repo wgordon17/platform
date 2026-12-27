@@ -54,19 +54,14 @@ new() { openshell sandbox create --name "$1" --from "docker.io/library/$2" --pol
 x() { local n=$1; shift; openshell sandbox exec -n "$n" --no-tty --no-login-shell -- "$@" </dev/null; }
 up() { local s; s=$(ms); until x "$1" true >/dev/null 2>&1 || (( $(ms)-s > 120000 )); do sleep 0.2; done; }
 
-say "# Diagnosis"
+say "# Read-only mount, with TMPDIR and HOME outside the workspace"
 new t probe-toolkit:1 false >/dev/null 2>&1; up t
-new r probe-toolkit:1 true policy-ro.yaml >/tmp/r.log 2>&1 &
-sleep 45
-kubectl -n openshell get pods -o wide | tee -a "$R"
-kubectl -n openshell get pod default--r -o json | jq -c '.spec|{v:.volumes,m:[.containers[].volumeMounts]}' | tee -a "$R"
-kubectl -n openshell logs default--r --all-containers --tail=40 2>&1 | cut -c1-700 | tee -a "$R"
-for n in $(kubectl -n openshell get pods --sort-by=.metadata.creationTimestamp -o name | grep supervisor | tail -1); do kubectl -n openshell logs "$n" --tail=40 2>&1 | cut -c1-700 | tee -a "$R"; done
-openshell logs r 2>&1 | tail -20 | cut -c1-500 | tee -a "$R"
-say "# Login shell"
-x t sh -c 'echo "echo PROFILE-RAN; touch /workspace/ran" > /workspace/.bash_profile'
-info "file written" x t cat /workspace/.bash_profile
-info "HOME=/workspace, login shell" openshell sandbox exec -n t --no-tty --env HOME=/workspace -- sh -c 'echo "home $HOME"; ls /workspace/ran'
-info "HOME=/workspace, no login shell" x t sh -c 'rm -f /workspace/ran'
-info "again without a login shell" openshell sandbox exec -n t --no-tty --no-login-shell --env HOME=/workspace -- sh -c 'echo "home $HOME"; ls /workspace/ran'
+x t sh -c 'echo hello > /workspace/small.txt'
+s=$(ms); new r probe-toolkit:1 true policy-ro.yaml >/tmp/c.log 2>&1; up r
+say "INFO  create to first command: $(( $(ms)-s )) ms"
+ok "read-only mount reads the other sandbox's file" x r grep hello /workspace/small.txt
+no "read-only mount refuses writes" "Read-only|$P" x r touch /workspace/no
+no "read-only mount refuses changes" "Read-only|$P" x r sh -c 'echo x >> /workspace/small.txt'
+ok "the other sandbox can still write" x t sh -c 'echo again >> /workspace/small.txt'
+ok "and the change is visible at once" x r grep again /workspace/small.txt
 exit 0

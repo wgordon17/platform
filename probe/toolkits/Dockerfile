@@ -16,5 +16,6 @@ USER 10001:10001
 # A separate toolkit image: toolkit-core stands in for a private toolkit, plus a marker file.
 FROM toolkit-core:probe AS toolkit
 USER root
+ENV HOME=/tmp TMPDIR=/tmp
 RUN mkdir -p /opt/private && echo MARKER-private > /opt/private/marker
 USER 10001:10001
