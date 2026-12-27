@@ -29,25 +29,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # A head that is not on main has no published images, so its images are built here.
-          - name: worker-certificate-support
+          # The first head with real certificates between Temporal's servers.
+          - name: internode-tls
             base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: c4db539f09a1b8d77ad838647031207a950be218
+            head: aefe66192149b8b5719140563b2016c339ee32f8
             edit: ''
-          # Temporal's servers stop before their successors start, and a stand-in for the certificates makes the renewal step
-          # run. Kubernetes refuses `type: Recreate` for the installed Deployments, also with `rollingUpdate: null`.
-          - name: no-surge-and-renewal
-            base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 5ded43036176f4bee367641602ee41e901fe0f18
-            edit: |
-              sed -i 's|^  replicas: {{ $.Values.temporal.server.replicaCount }}$|&\n  strategy:\n    type: RollingUpdate\n    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}|' charts/platform/templates/temporal.yaml
-              sed -i 's|(dict "checksum/config" $configChecksum)|(dict "checksum/config" $configChecksum "checksum/temporal-tls" (toString .Values.temporal.tls.revision))|' charts/platform/templates/temporal.yaml
-              sed -i 's|^temporal:$|&\n  tls: {revision: 1}|' charts/platform/values.yaml
-              mise exec -- jq '.properties.temporal.properties.tls = {"type": "object"}' charts/platform/values.schema.json > "$RUNNER_TEMP/schema.json"
-              mv "$RUNNER_TEMP/schema.json" charts/platform/values.schema.json
-              printf '%s\n' '{{- if .Values.temporal.enabled }}' 'apiVersion: v1' 'kind: Secret' 'metadata:' \
-                '  name: {{ include "platform.temporalFullname" . }}-internode-tls' 'stringData:' \
-                '  ca.crt: "stand-in for CA {{ .Values.temporal.tls.revision }}"' '{{- end }}' > charts/platform/templates/temporal-tls.yaml
     env:
       CLUSTER_NAME: rehearsal-temporal
       PROFILE: full
