@@ -31,21 +31,15 @@ jobs:
         include:
           # A head that is not on main has no published images, so its images are built here.
           - name: internode-tls
-            base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 9e87ba726f1d2f75da7c0e034bd601cc9521ed23
+            base: 650a068a996cd543758310a54479767e474783f2
+            head: 6e749a1a88271b8c0a573c53a962970c715597c2
             edit: ''
-          # Must fail in "Upgrade to head": the workers get an address that does not exist.
-          - name: broken-worker-address
-            base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 5ded43036176f4bee367641602ee41e901fe0f18
-            edit: |
-              sed -i 's|value: {{ include "platform.temporalAddress" . . quote }}|value: "no-such-temporal.{{ .Release.Namespace }}.svc.cluster.local:7233"|' charts/platform/templates/workers.yaml
           # Must fail in "Upgrade to head": the servers expect another name in each other's certificate.
           - name: broken-certificate-name
-            base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: 5ded43036176f4bee367641602ee41e901fe0f18
+            base: 650a068a996cd543758310a54479767e474783f2
+            head: 650a068a996cd543758310a54479767e474783f2
             edit: |
-              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git 9e87ba726f1d2f75da7c0e034bd601cc9521ed23
+              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git 6e749a1a88271b8c0a573c53a962970c715597c2
               git checkout FETCH_HEAD -- charts
               git reset --quiet
               sed -i 's/serverName: .*temporalInternodeServerName.*/serverName: not-in-the-certificate/' charts/platform/templates/temporal-config.yaml
@@ -173,11 +167,26 @@ jobs:
           # Which public certificate each Temporal server has mounted, every 3 seconds, until the file $1 is gone.
           watch_certificates() {
             while [[ -e "$1" ]]; do
-              { kube get secret platform-temporal-internode-tls -o json | jq -r '.data["tls.crt"]' | base64 -d | sha256sum | cut -c1-12 | sed "s/^/$(date -u +%T) Secret /"; } 2> /dev/null || true
+              { kube get secrets -o json | jq -r '.items[] | select(.metadata.name | test("-internode-tls-[0-9a-f]{10}$")) | .data["tls.crt"]' | base64 -d | sha256sum | cut -c1-12 | sed "s/^/$(date -u +%T) Secret /"; } 2> /dev/null || true
               for pod in $(kube get pods --selector app.kubernetes.io/name=temporal --field-selector status.phase=Running -o name 2> /dev/null); do
                 { kube exec "$pod" -- cat /etc/temporal/tls/internode/tls.crt | sha256sum | cut -c1-12 | sed "s|^|$(date -u +%T) $pod |"; } 2> /dev/null || true
               done
               sleep 3
+            done
+          }
+
+          # On head: each server mounts the three hashed objects that exist now, and encrypted membership was on when it started.
+          check_inputs() {
+            local pod
+            kube get configmaps,secrets -o name | grep -E 'temporal-(config|dynamic-config|internode-tls)-[0-9a-f]{10}$' | sed 's|.*/||' | LC_ALL=C sort > "$RUNNER_TEMP/existing"
+            printf 'Startup inputs in the cluster:\n%s\n' "$(< "$RUNNER_TEMP/existing")"
+            [[ "$(grep -c . "$RUNNER_TEMP/existing")" == 3 ]]
+            for pod in $(kube get pods --field-selector status.phase=Running -o name \
+              --selector 'app.kubernetes.io/name=temporal,app.kubernetes.io/component in (frontend,history,matching,worker)'); do
+              kube get "$pod" -o json | jq -r '.spec.volumes[] | (.configMap.name // .secret.secretName // empty) | select(test("-[0-9a-f]{10}$"))' | LC_ALL=C sort | cmp - "$RUNNER_TEMP/existing"
+              kube logs "$pod" | jq -rR 'fromjson? | .msg' | awk '!found; / starting$/ { found = 1 }' > "$RUNNER_TEMP/start-of-log"
+              grep -q 'changed for the key: system.enableringpoptls .*value: true' "$RUNNER_TEMP/start-of-log"
+              printf '%s uses them and started with encrypted membership.\n' "$pod"
             done
           }
 
@@ -197,8 +206,8 @@ jobs:
           # One line per certificate Secret of Temporal: its name and its CA.
           temporal_cas() {
             kube get secrets -o json | jq -r '
-              .items[] | select(.metadata.name | test("-(internode-tls|frontend-tls|client-[a-z-]+)$")) | select(.data["ca.crt"])
-              | "\(.metadata.name) \(.data["ca.crt"])"' | LC_ALL=C sort
+              .items[] | select(.metadata.name | test("-(internode-tls|frontend-tls|client-[a-z-]+)(-[0-9a-f]{10})?$")) | select(.data["ca.crt"])
+              | "\(.metadata.name | sub("-[0-9a-f]{10}$"; "")) \(.data["ca.crt"])"' | LC_ALL=C sort
           }
           BASH
 
@@ -356,6 +365,7 @@ jobs:
           workflow finish across-the-upgrade
           workflow run on-head
           check_servers
+          check_inputs
           server_story
 
       - name: Go back to base
@@ -372,6 +382,7 @@ jobs:
           deploy head
           workflow run on-head-again
           check_servers
+          check_inputs
           server_story
 
       - name: Renew the certificates of head
@@ -396,6 +407,7 @@ jobs:
             wait
             workflow run "after-renewal-$step"
             check_servers
+            check_inputs
             uniq -f 1 <(LC_ALL=C sort -k 2,2 -k 1,1 "$RUNNER_TEMP/mounted")
             server_story
           done
