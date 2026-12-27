@@ -29,11 +29,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The first head with real certificates between Temporal's servers.
-          - name: internode-tls
+          # Only the charts of the commit in `edit` differ from main, so main's published images are used.
+          - name: internode-tls-renewals
             base: 5ded43036176f4bee367641602ee41e901fe0f18
-            head: aefe66192149b8b5719140563b2016c339ee32f8
-            edit: ''
+            head: 5ded43036176f4bee367641602ee41e901fe0f18
+            edit: |
+              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git aefe66192149b8b5719140563b2016c339ee32f8
+              git checkout FETCH_HEAD -- charts
     env:
       CLUSTER_NAME: rehearsal-temporal
       PROFILE: full
@@ -150,6 +152,30 @@ jobs:
               | (.[] | "\(.name) started=\(.started) replaced=\(.replaced) ready=\(.ready) restarts since the deploy began=\(.new)"),
                 if length >= 4 and all(.[]; .ready and .new <= $limit) then "All \(length) Temporal servers are ready, none restarted more than \($limit) times."
                 else error("a Temporal server is missing, not ready, or restarted more than \($limit) times") end'
+          }
+
+          # Which public certificate each Temporal server has mounted, every 3 seconds, until the file $1 is gone.
+          watch_certificates() {
+            while [[ -e "$1" ]]; do
+              { kube get secret platform-temporal-internode-tls -o json | jq -r '.data["tls.crt"]' | base64 -d | sha256sum | cut -c1-12 | sed "s/^/$(date -u +%T) Secret /"; } 2> /dev/null || true
+              for pod in $(kube get pods --selector app.kubernetes.io/name=temporal --field-selector status.phase=Running -o name 2> /dev/null); do
+                { kube exec "$pod" -- cat /etc/temporal/tls/internode/tls.crt | sha256sum | cut -c1-12 | sed "s|^|$(date -u +%T) $pod |"; } 2> /dev/null || true
+              done
+              sleep 3
+            done
+          }
+
+          # How the servers found each other, also in containers that have ended.
+          server_story() {
+            local pod previous
+            for pod in $(kube get pods --selector app.kubernetes.io/name=temporal --field-selector status.phase=Running -o name); do
+              kube get "$pod" -o json | jq -c '[.status.containerStatuses[] | {restartCount, state, lastState}]'
+              for previous in true false; do
+                printf '::group::%s previous=%s\n' "$pod" "$previous"
+                { kube logs "$pod" --previous="$previous" 2> /dev/null || true; } | jq -rR 'fromjson? | select((.level | IN("warn", "error", "fatal", "panic")) or ((.msg // "") | test("bootstrap|reachable members|starting|started|Build info|healthy|ringpop|Stop"))) | select((.msg // "") | test("queue reader|rescheduler|CHASM") | not) | "\(.ts) \(.level) \(.service // "") \(.msg) \(.error // "") \(.["bootstrap-hostports"] // "") \(.addresses // "")"' | cut -c1-400 | awk 'NR <= 90'
+                printf '::endgroup::\n'
+              done
+            done
           }
 
           # One line per certificate Secret of Temporal: its name and its CA.
@@ -343,9 +369,17 @@ jobs:
             exit 0
           fi
           temporal_cas > "$RUNNER_TEMP/cas-before"
-          deploy head --set "temporal.tls.revision=$((revision + 1))"
-          workflow run after-renewal
-          check_servers
+          for step in 1 2 3 4; do
+            touch "$RUNNER_TEMP/watching"
+            watch_certificates "$RUNNER_TEMP/watching" > "$RUNNER_TEMP/mounted" &
+            deploy head --set "temporal.tls.revision=$((revision + step))"
+            rm "$RUNNER_TEMP/watching"
+            wait
+            workflow run "after-renewal-$step"
+            check_servers 5
+            uniq -f 1 <(LC_ALL=C sort -k 2,2 -k 1,1 "$RUNNER_TEMP/mounted")
+            server_story
+          done
           temporal_cas > "$RUNNER_TEMP/cas-after"
           printf 'Certificate Secrets before:\n%s\nafter:\n%s\n' "$(cut -d' ' -f1 "$RUNNER_TEMP/cas-before")" "$(cut -d' ' -f1 "$RUNNER_TEMP/cas-after")"
           [[ -s "$RUNNER_TEMP/cas-before" ]]
