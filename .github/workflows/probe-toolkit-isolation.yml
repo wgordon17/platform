@@ -1,0 +1,19 @@
+name: Probe toolkit isolation
+on:
+  push:
+    branches: [probe/toolkit-isolation]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run probe
+        run: bash probe/toolkits/run.sh
+      - name: Results
+        if: always()
+        run: cat probe/toolkits/results.txt | tee -a "$GITHUB_STEP_SUMMARY" || true

@@ -1,0 +1,7 @@
+#!/bin/sh
+# A second toolkit: its own folder, its own interpreter, and the workspace.
+D=/opt/toolkits/demo
+mkdir -p /tmp/demo
+export TMPDIR=/tmp/demo HOME=/tmp/demo PYTHONHOME=$D/py LD_LIBRARY_PATH=$D/py/lib
+exec /usr/local/bin/jail -r /usr/lib -r /etc -r /proc -r $D \
+  -w /dev/null -w /tmp/demo -w /workspace -- $D/py/bin/python3.14 "$@"
