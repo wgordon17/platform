@@ -37,6 +37,14 @@ jobs:
               git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git aefe66192149b8b5719140563b2016c339ee32f8
               git checkout FETCH_HEAD -- charts
               git reset --quiet
+          - name: internode-tls-short-join
+            base: 5ded43036176f4bee367641602ee41e901fe0f18
+            head: 5ded43036176f4bee367641602ee41e901fe0f18
+            edit: |
+              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git aefe66192149b8b5719140563b2016c339ee32f8
+              git checkout FETCH_HEAD -- charts
+              git reset --quiet
+              sed -i 's/maxJoinDuration: 30s/maxJoinDuration: 10s/' charts/platform/templates/temporal-config.yaml
     env:
       CLUSTER_NAME: rehearsal-temporal
       PROFILE: full
@@ -340,21 +348,24 @@ jobs:
           deploy head
           workflow finish across-the-upgrade
           workflow run on-head
-          check_servers
+          check_servers 5
+          server_story
 
       - name: Go back to base
         run: |
           source "$RUNNER_TEMP/rehearsal.sh"
           deploy base
           workflow run back-on-base
-          check_servers
+          check_servers 5
+          server_story
 
       - name: Upgrade to head again
         run: |
           source "$RUNNER_TEMP/rehearsal.sh"
           deploy head
           workflow run on-head-again
-          check_servers
+          check_servers 5
+          server_story
 
       - name: Renew the certificates of head
         run: |
