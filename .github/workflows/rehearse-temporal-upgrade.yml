@@ -31,15 +31,15 @@ jobs:
         include:
           # A head that is not on main has no published images, so its images are built here.
           - name: internode-tls
-            base: 650a068a996cd543758310a54479767e474783f2
-            head: 6e749a1a88271b8c0a573c53a962970c715597c2
+            base: d54f1cc4af75fd6ce6ad50bdc267f75124cbe966
+            head: 98f3f365bde1e477e395d61d0ec8b06eedf7b3b8
             edit: ''
           # Must fail in "Upgrade to head": the servers expect another name in each other's certificate.
           - name: broken-certificate-name
-            base: 650a068a996cd543758310a54479767e474783f2
-            head: 650a068a996cd543758310a54479767e474783f2
+            base: d54f1cc4af75fd6ce6ad50bdc267f75124cbe966
+            head: d54f1cc4af75fd6ce6ad50bdc267f75124cbe966
             edit: |
-              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git 6e749a1a88271b8c0a573c53a962970c715597c2
+              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git 98f3f365bde1e477e395d61d0ec8b06eedf7b3b8
               git checkout FETCH_HEAD -- charts
               git reset --quiet
               sed -i 's/serverName: .*temporalInternodeServerName.*/serverName: not-in-the-certificate/' charts/platform/templates/temporal-config.yaml
@@ -379,7 +379,8 @@ jobs:
       - name: Upgrade to head again
         run: |
           source "$RUNNER_TEMP/rehearsal.sh"
-          deploy head
+          # As the chart's README asks after the way back: a revision above the one used before.
+          deploy head --set temporal.tls.revision=2
           workflow run on-head-again
           check_servers
           check_inputs
@@ -402,7 +403,7 @@ jobs:
           for step in 1 2; do
             touch "$RUNNER_TEMP/watching"
             watch_certificates "$RUNNER_TEMP/watching" > "$RUNNER_TEMP/mounted" &
-            deploy head --set "temporal.tls.revision=$((revision + step))"
+            deploy head --set "temporal.tls.revision=$((revision + 1 + step))"
             rm "$RUNNER_TEMP/watching"
             wait
             workflow run "after-renewal-$step"
