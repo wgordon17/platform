@@ -32,14 +32,14 @@ jobs:
           # A head that is not on main has no published images, so its images are built here.
           - name: internode-tls
             base: d54f1cc4af75fd6ce6ad50bdc267f75124cbe966
-            head: 98f3f365bde1e477e395d61d0ec8b06eedf7b3b8
+            head: fa2a619e1a315db4426d1d071f0a5f51b1505fc6
             edit: ''
           # Must fail in "Upgrade to head": the servers expect another name in each other's certificate.
           - name: broken-certificate-name
             base: d54f1cc4af75fd6ce6ad50bdc267f75124cbe966
             head: d54f1cc4af75fd6ce6ad50bdc267f75124cbe966
             edit: |
-              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git 98f3f365bde1e477e395d61d0ec8b06eedf7b3b8
+              git fetch --quiet --depth=1 https://github.com/wgordon17/platform.git fa2a619e1a315db4426d1d071f0a5f51b1505fc6
               git checkout FETCH_HEAD -- charts
               git reset --quiet
               sed -i 's/serverName: .*temporalInternodeServerName.*/serverName: not-in-the-certificate/' charts/platform/templates/temporal-config.yaml
