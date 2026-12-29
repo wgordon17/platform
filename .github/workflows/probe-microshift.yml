@@ -1,0 +1,485 @@
+# This workflow is managed by gh actions-lock.
+
+name: Probe MicroShift (MINC)
+
+on:
+  push:
+    branches: [probe/microshift-cluster]
+
+permissions:
+  contents: read
+
+env:
+  MINC_IMAGE: quay.io/minc-org/minc:4.22.0-okd-scos.ec.10-amd64@sha256:950825d29249b06f535cf839394bcf7095a175c57b4afc9d187a6c8f2096348b
+  MINC_VERSION: v0.2.0
+  MINC_SHA256: d9089a8e2c69d287455846a013915799be610eb899ec12183475507b3250d7a8
+
+jobs:
+  reliability:
+    name: Reliability trial ${{ matrix.trial }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3, 4, 5]
+    steps:
+      - name: Pull digest-pinned MINC image
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          docker pull "$MINC_IMAGE"
+          t1=$(date +%s)
+          echo "pull_seconds=$((t1 - t0))" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run 2 direct-Docker MicroShift start/ready/delete cycles
+        run: |
+          set -euo pipefail
+          for cycle in 1 2; do
+            name="ms-t${{ matrix.trial }}-c${cycle}"
+            kc="$RUNNER_TEMP/${name}.kubeconfig"
+            t_start=$(date +%s)
+            docker run -d --name "$name" \
+              --hostname 127.0.0.1.nip.io \
+              --privileged \
+              -p 127.0.0.1:6443:6443 \
+              -p 127.0.0.1:9080:80 \
+              -p 127.0.0.1:9443:443 \
+              -v "${name}-storage:/host-container" \
+              "$MINC_IMAGE" >/dev/null
+
+            # Wait for microshift systemd unit and kubeconfig
+            for _ in $(seq 1 90); do
+              if docker exec "$name" systemctl is-active --quiet microshift 2>/dev/null \
+                && docker exec "$name" test -s /var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig 2>/dev/null; then
+                break
+              fi
+              sleep 2
+            done
+            t_svc=$(date +%s)
+            docker exec "$name" cat /var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig > "$kc"
+            chmod 600 "$kc"
+
+            # Wait for node Ready
+            for _ in $(seq 1 90); do
+              ready_status=$(KUBECONFIG="$kc" kubectl get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+              if [ "$ready_status" = "True" ]; then
+                break
+              fi
+              sleep 2
+            done
+            t_node=$(date +%s)
+
+            # Wait for all system pods Ready
+            ready=false
+            for _ in $(seq 1 90); do
+              not_ready=$(KUBECONFIG="$kc" kubectl get pods -A --no-headers 2>/dev/null | awk '$2 !~ /^([0-9]+)\/\1$/ || $3 != "Running" {print}' | wc -l)
+              total=$(KUBECONFIG="$kc" kubectl get pods -A --no-headers 2>/dev/null | wc -l)
+              if [ "$total" -gt 0 ] && [ "$not_ready" -eq 0 ]; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            t_pods=$(date +%s)
+            mem=$(docker stats --no-stream --format '{{.MemUsage}}' "$name")
+            kver=$(KUBECONFIG="$kc" kubectl version -o json | jq -r '.serverVersion.gitVersion')
+
+            echo "trial=${{ matrix.trial }} cycle=${cycle} ready=${ready} svc_s=$((t_svc - t_start)) node_s=$((t_node - t_start)) pods_s=$((t_pods - t_start)) mem=\"${mem}\" k8s=${kver}" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$ready" != true ]; then
+              KUBECONFIG="$kc" kubectl get nodes,pods -A -o wide || true
+              docker rm -f "$name" || true
+              docker volume rm -f "${name}-storage" || true
+              exit 1
+            fi
+            docker rm -f "$name" >/dev/null
+            docker volume rm -f "${name}-storage" >/dev/null
+          done
+
+      - name: Test pinned minc v0.2.0 CLI (Docker and Podman providers)
+        if: matrix.trial == 1
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/minc" \
+            "https://github.com/minc-org/minc/releases/download/${MINC_VERSION}/minc_linux_amd64"
+          echo "${MINC_SHA256}  $RUNNER_TEMP/minc" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/minc"
+
+          echo "=== minc v0.2.0 with --provider docker ==="
+          t0=$(date +%s)
+          KUBECONFIG="$RUNNER_TEMP/minc-docker.kc" "$RUNNER_TEMP/minc" create \
+            --provider docker \
+            --microshift-version 4.22.0-okd-scos.ec.10 \
+            --disable-overlay-cache \
+            --log-level debug || echo "minc_docker_failed=true"
+          t1=$(date +%s)
+          echo "minc_docker_seconds=$((t1 - t0))" | tee -a "$GITHUB_STEP_SUMMARY"
+          KUBECONFIG="$RUNNER_TEMP/minc-docker.kc" kubectl get nodes,pods -A || true
+          KUBECONFIG="$RUNNER_TEMP/minc-docker.kc" "$RUNNER_TEMP/minc" delete --provider docker || docker rm -f microshift || true
+
+          echo "=== minc v0.2.0 with --provider podman (sudo) ==="
+          podman --version || true
+          sudo podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}}' || true
+          t0=$(date +%s)
+          KUBECONFIG="$RUNNER_TEMP/minc-podman.kc" "$RUNNER_TEMP/minc" create \
+            --provider podman \
+            --microshift-version 4.22.0-okd-scos.ec.10 \
+            --log-level debug || echo "minc_podman_failed=true"
+          t1=$(date +%s)
+          echo "minc_podman_seconds=$((t1 - t0))" | tee -a "$GITHUB_STEP_SUMMARY"
+          KUBECONFIG="$RUNNER_TEMP/minc-podman.kc" kubectl get nodes,pods -A || true
+          KUBECONFIG="$RUNNER_TEMP/minc-podman.kc" "$RUNNER_TEMP/minc" delete --provider podman || sudo podman rm -f microshift || true
+
+  capabilities:
+    name: Capabilities, side-by-side, image load, netpol, storage, kind baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.6.1
+
+      - name: Measure kind baseline on ubuntu-latest
+        run: |
+          set -euo pipefail
+          KIND_NODE_IMAGE=$(sed -n 's/^KIND_NODE_IMAGE="\(.*\)"$/\1/p' tools/scripts/deploy.sh)
+          t0=$(date +%s)
+          docker pull "$KIND_NODE_IMAGE"
+          t1=$(date +%s)
+          mise exec -- kind create cluster --name kind-baseline --image "$KIND_NODE_IMAGE" \
+            --kubeconfig "$RUNNER_TEMP/kind.kc" --wait 300s
+          t2=$(date +%s)
+          mem=$(docker stats --no-stream --format '{{.MemUsage}}' kind-baseline-control-plane)
+          kver=$(KUBECONFIG="$RUNNER_TEMP/kind.kc" kubectl version -o json | jq -r '.serverVersion.gitVersion')
+          echo "kind_pull_s=$((t1 - t0)) kind_create_s=$((t2 - t1)) kind_mem=\"${mem}\" kind_k8s=${kver}" | tee -a "$GITHUB_STEP_SUMMARY"
+          mise exec -- kind delete cluster --name kind-baseline --kubeconfig "$RUNNER_TEMP/kind.kc"
+
+      - name: Test 2 side-by-side MicroShift containers on Docker
+        run: |
+          set -euo pipefail
+          docker pull "$MINC_IMAGE"
+          for idx in 1 2; do
+            api_port=$((6442 + idx))
+            http_port=$((9079 + idx))
+            https_port=$((9442 + idx))
+            name="ms-sbs-${idx}"
+            docker run -d --name "$name" \
+              --hostname 127.0.0.1.nip.io \
+              --privileged \
+              -p "127.0.0.1:${api_port}:6443" \
+              -p "127.0.0.1:${http_port}:80" \
+              -p "127.0.0.1:${https_port}:443" \
+              -v "${name}-storage:/host-container" \
+              "$MINC_IMAGE" >/dev/null
+          done
+
+          for idx in 1 2; do
+            api_port=$((6442 + idx))
+            name="ms-sbs-${idx}"
+            kc="$RUNNER_TEMP/${name}.kc"
+            for _ in $(seq 1 90); do
+              if docker exec "$name" test -s /var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig 2>/dev/null; then
+                break
+              fi
+              sleep 2
+            done
+            docker exec "$name" cat /var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig \
+              | sed "s|https://127.0.0.1.nip.io:6443|https://127.0.0.1:${api_port}|g; s|https://127.0.0.1:6443|https://127.0.0.1:${api_port}|g" > "$kc"
+            chmod 600 "$kc"
+            # Wait for node Ready
+            for _ in $(seq 1 90); do
+              ready_status=$(KUBECONFIG="$kc" kubectl get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+              if [ "$ready_status" = "True" ]; then
+                break
+              fi
+              sleep 2
+            done
+            uid=$(KUBECONFIG="$kc" kubectl get ns kube-system -o jsonpath='{.metadata.uid}')
+            echo "sbs_${idx}_uid=${uid} port=${api_port}" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}' ms-sbs-1 ms-sbs-2 | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # Keep ms-sbs-1 for capability tests, delete ms-sbs-2
+          docker rm -f ms-sbs-2 >/dev/null
+          docker volume rm -f ms-sbs-2-storage >/dev/null
+
+      - name: Inspect container internals, local image load, registry mirrors, storage, SCC, service-ca, VAP, NetworkPolicy
+        run: |
+          set -euo pipefail
+          name="ms-sbs-1"
+          kc="$RUNNER_TEMP/${name}.kc"
+          export KUBECONFIG="$kc"
+
+          echo "=== Container internals (CRI-O, tools, CNI, storage) ==="
+          docker exec "$name" bash -c '
+            for cmd in podman crictl ctr skopeo crio microshift; do
+              printf "%s: %s\n" "$cmd" "$(command -v "$cmd" || echo MISSING)"
+            done
+            echo "--- /etc/containers/registries.conf.d ---"
+            ls -la /etc/containers/registries.conf* /etc/containers/registries.conf.d/ 2>&1 || true
+            echo "--- /etc/cni/net.d ---"
+            ls -la /etc/cni/net.d/ 2>&1 || true
+            cat /etc/cni/net.d/* 2>&1 || true
+          '
+
+          echo "=== API resources: SCC, VAP, StorageClass, service-ca ==="
+          kubectl get storageclass -o wide || true
+          kubectl get scc || true
+          kubectl api-resources | grep -E 'validatingadmission|securitycontext|storageclass|networkpolic|route' || true
+          kubectl get pods -A -o wide
+
+          echo "=== Test local image load into CRI-O ==="
+          docker pull --quiet busybox:1.37.0-musl
+          docker tag busybox:1.37.0-musl ghcr.io/agent-director/probe-local:local
+          if docker exec "$name" command -v podman >/dev/null 2>&1; then
+            t0=$(date +%s)
+            docker save ghcr.io/agent-director/probe-local:local | docker exec -i "$name" podman load
+            t1=$(date +%s)
+            echo "image_load_via_podman_s=$((t1 - t0))" | tee -a "$GITHUB_STEP_SUMMARY"
+            docker exec "$name" crictl images | grep probe-local || true
+          else
+            echo "podman_not_in_container=true" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+          kubectl create ns probe-cap
+          kubectl -n probe-cap run test-local-img \
+            --image=ghcr.io/agent-director/probe-local:local \
+            --image-pull-policy=Never \
+            --restart=Never \
+            --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"test-local-img","image":"ghcr.io/agent-director/probe-local:local","imagePullPolicy":"Never","command":["sh","-c","id; echo ok"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+          kubectl -n probe-cap wait --for=jsonpath='{.status.phase}'=Succeeded pod/test-local-img --timeout=60s || {
+            kubectl -n probe-cap describe pod/test-local-img
+          }
+          echo "local_img_logs=$(kubectl -n probe-cap logs pod/test-local-img || true)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          echo "=== Test fixed UID 10001 and 65532 under restricted-v2 SCC ==="
+          for uid in 10001 65532; do
+            if kubectl -n probe-cap run "test-uid-${uid}" \
+              --image=ghcr.io/agent-director/probe-local:local \
+              --image-pull-policy=Never \
+              --restart=Never \
+              --overrides="{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":${uid},\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"test-uid-${uid}\",\"image\":\"ghcr.io/agent-director/probe-local:local\",\"imagePullPolicy\":\"Never\",\"command\":[\"sh\",\"-c\",\"id\"],\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}" 2>&1; then
+              echo "fixed_uid_${uid}=ALLOWED" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "fixed_uid_${uid}=REJECTED_BY_SCC" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+          echo "=== Test openshift-service-ca serving cert annotation ==="
+          kubectl -n probe-cap apply -f - <<'EOF'
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: probe-tls-svc
+            annotations:
+              service.beta.openshift.io/serving-cert-secret-name: probe-tls-secret
+          spec:
+            selector:
+              app: probe-tls
+            ports:
+              - port: 443
+          EOF
+          svc_ca=false
+          for _ in $(seq 1 30); do
+            tls_crt=$(kubectl -n probe-cap get secret probe-tls-secret -o jsonpath='{.data.tls\.crt}' 2>/dev/null || true)
+            if [ -n "$tls_crt" ]; then
+              svc_ca=true
+              break
+            fi
+            sleep 2
+          done
+          echo "service_ca_serving_cert=${svc_ca}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          echo "=== Test PVC dynamic provisioning ==="
+          kubectl -n probe-cap apply -f - <<'EOF'
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: probe-pvc
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 100Mi
+          EOF
+          sleep 10
+          echo "pvc_status=$(kubectl -n probe-cap get pvc probe-pvc -o jsonpath='{.status.phase}')" | tee -a "$GITHUB_STEP_SUMMARY"
+          kubectl -n probe-cap describe pvc probe-pvc | tail -n 15
+
+          echo "=== Test NetworkPolicy enforcement ==="
+          kubectl -n probe-cap apply -f - <<'EOF'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: np-server
+            labels:
+              role: server
+          spec:
+            securityContext:
+              runAsNonRoot: true
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: srv
+                image: ghcr.io/agent-director/probe-local:local
+                imagePullPolicy: Never
+                command: ["sh", "-c", "nc -lk -p 8080 -e printf 'HTTP/1.1 200 OK\\r\\n\\r\\nok\\n'"]
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+          ---
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: deny-all-server
+          spec:
+            podSelector:
+              matchLabels:
+                role: server
+            policyTypes: [Ingress]
+          EOF
+          kubectl -n probe-cap wait --for=condition=Ready pod/np-server --timeout=60s || kubectl -n probe-cap describe pod/np-server
+          srv_ip=$(kubectl -n probe-cap get pod np-server -o jsonpath='{.status.podIP}')
+          kubectl -n probe-cap run np-client \
+            --image=ghcr.io/agent-director/probe-local:local \
+            --image-pull-policy=Never \
+            --restart=Never \
+            --overrides="{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"np-client\",\"image\":\"ghcr.io/agent-director/probe-local:local\",\"imagePullPolicy\":\"Never\",\"command\":[\"sh\",\"-c\",\"if nc -z -w 3 ${srv_ip} 8080; then echo REACHABLE; else echo BLOCKED; fi\"],\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}"
+          kubectl -n probe-cap wait --for=jsonpath='{.status.phase}'=Succeeded pod/np-client --timeout=60s || true
+          echo "netpol_deny_result=$(kubectl -n probe-cap logs pod/np-client || true)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          echo "=== Test ValidatingAdmissionPolicy ==="
+          kubectl apply -f - <<'EOF'
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicy
+          metadata:
+            name: probe-deny-latest
+          spec:
+            failurePolicy: Fail
+            matchConstraints:
+              resourceRules:
+                - apiGroups: [""]
+                  apiVersions: ["v1"]
+                  operations: ["CREATE"]
+                  resources: ["pods"]
+            validations:
+              - expression: "object.spec.containers.all(c, !c.image.endsWith(':forbidden'))"
+                message: "forbidden tag blocked"
+          ---
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicyBinding
+          metadata:
+            name: probe-deny-latest-binding
+          spec:
+            policyName: probe-deny-latest
+            validationActions: [Deny]
+            matchResources:
+              namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: probe-cap
+          EOF
+          sleep 3
+          vap_out=$(kubectl -n probe-cap run vap-test --image=example.com/x:forbidden --restart=Never 2>&1 || true)
+          if grep -q "forbidden tag blocked" <<< "$vap_out"; then
+            echo "vap_enforced=true" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "vap_enforced=false" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f ms-sbs-1 ms-sbs-2 2>/dev/null || true
+          docker volume rm -f ms-sbs-1-storage ms-sbs-2-storage 2>/dev/null || true
+
+  chart-install:
+    name: Platform chart + image-policy + postgres-operator trial
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.6.1
+
+      - name: Start MicroShift container
+        run: |
+          set -euo pipefail
+          docker pull "$MINC_IMAGE"
+          docker run -d --name ms-chart \
+            --hostname 127.0.0.1.nip.io \
+            --privileged \
+            -p 127.0.0.1:6443:6443 \
+            -p 127.0.0.1:9080:80 \
+            -p 127.0.0.1:9443:443 \
+            -v ms-chart-storage:/host-container \
+            "$MINC_IMAGE" >/dev/null
+          for _ in $(seq 1 90); do
+            if docker exec ms-chart test -s /var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec ms-chart cat /var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig > "$RUNNER_TEMP/ms-chart.kc"
+          chmod 600 "$RUNNER_TEMP/ms-chart.kc"
+          for _ in $(seq 1 90); do
+            ready_status=$(KUBECONFIG="$RUNNER_TEMP/ms-chart.kc" kubectl get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+            if [ "$ready_status" = "True" ]; then
+              break
+            fi
+            sleep 2
+          done
+          for _ in $(seq 1 90); do
+            not_ready=$(KUBECONFIG="$RUNNER_TEMP/ms-chart.kc" kubectl get pods -A --no-headers 2>/dev/null | awk '$2 !~ /^([0-9]+)\/\1$/ || $3 != "Running" {print}' | wc -l)
+            total=$(KUBECONFIG="$RUNNER_TEMP/ms-chart.kc" kubectl get pods -A --no-headers 2>/dev/null | wc -l)
+            if [ "$total" -gt 0 ] && [ "$not_ready" -eq 0 ]; then
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Try postgres-operator + platform chart with useOcpServingCert=true
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ms-chart.kc"
+          kubectl create ns platform
+
+          echo "=== Install postgres-operator 2.0.3 ==="
+          mise exec -- helm repo add postgres-operator-charts https://opensource.zalando.com/postgres-operator/charts/postgres-operator
+          mise exec -- helm repo update
+          mise exec -- helm upgrade --install postgres-operator postgres-operator-charts/postgres-operator \
+            --version 2.0.3 --namespace platform \
+            -f charts/postgres-operator-values.yaml --timeout 180s || true
+          mise exec -- helm upgrade --install postgres-operator-rbac charts/postgres-operator-rbac \
+            --namespace platform --set operatorNamespace=platform --set targetNamespace=platform || true
+          sleep 15
+          echo "--- postgres-operator pods & events ---"
+          kubectl -n platform get pods,rs -o wide || true
+          kubectl -n platform get events --sort-by=.lastTimestamp | tail -n 20 || true
+
+          echo "=== Install charts/platform with global.tls.useOcpServingCert=true ==="
+          # Use placeholder backup age recipient (test-only public key) and kind profile (temporalDev)
+          AGE_PUB="age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+          mise exec -- helm upgrade --install platform charts/platform \
+            --namespace platform \
+            -f charts/platform/values-kind.yaml \
+            --set global.tls.useOcpServingCert=true \
+            --set "backup.agePublicKey=${AGE_PUB}" \
+            --timeout 180s || true
+          sleep 30
+          echo "--- platform workloads, PVCs, Secrets, FailedCreate events ---"
+          kubectl -n platform get pods,pvc,secrets -o wide || true
+          echo "--- FailedCreate / Warning events ---"
+          kubectl -n platform get events --field-selector type=Warning --sort-by=.lastTimestamp | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f ms-chart 2>/dev/null || true
+          docker volume rm -f ms-chart-storage 2>/dev/null || true
