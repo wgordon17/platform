@@ -1,0 +1,469 @@
+name: Probe MicroShift Step 1
+
+on:
+  push:
+    branches:
+      - probe/microshift-step1
+
+permissions: {}
+
+env:
+  MINC_IMAGE: quay.io/minc-org/minc:4.22.0-okd-scos.ec.10-amd64@sha256:950825d29249b06f535cf839394bcf7095a175c57b4afc9d187a6c8f2096348b
+
+jobs:
+  step1-probe:
+    name: Step 1 five-point MicroShift probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Pull MINC and resolve storage image digests
+        run: |
+          set -euo pipefail
+          docker pull --quiet "$MINC_IMAGE"
+          docker pull --quiet docker.io/rancher/local-path-provisioner:v0.0.39
+          docker pull --quiet docker.io/library/busybox:1.37.0-musl
+          echo "=== RESOLVED DIGESTS ==="
+          docker inspect --format='PROVISIONER={{index .RepoDigests 0}}' docker.io/rancher/local-path-provisioner:v0.0.39
+          docker inspect --format='BUSYBOX={{index .RepoDigests 0}}' docker.io/library/busybox:1.37.0-musl
+
+          echo "=== DEFAULT IMAGE CONFIG ==="
+          docker run --rm --entrypoint bash "$MINC_IMAGE" -c '
+            ls -la /etc/microshift /etc/microshift/config.d 2>&1 || true
+            cat /etc/microshift/config.yaml 2>&1 || true
+            for f in /etc/microshift/config.d/*; do
+              [ -f "$f" ] && echo "--- $f ---" && cat "$f"
+            done
+          '
+
+      - name: Boot MicroShift with 127.0.0.1 SAN, 10.96.0.0/12 serviceNetwork, and mirror.gcr.io
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ms-cfg"
+          cat > "$RUNNER_TEMP/ms-cfg/10-ci-override.yaml" <<'EOF'
+          apiServer:
+            subjectAltNames:
+              - "127.0.0.1"
+          network:
+            serviceNetwork:
+              - "10.96.0.0/12"
+          EOF
+
+          cat > "$RUNNER_TEMP/ms-cfg/99-mirror.conf" <<'EOF'
+          [[registry]]
+          prefix = "docker.io"
+          location = "registry-1.docker.io"
+          [[registry.mirror]]
+          location = "mirror.gcr.io"
+          EOF
+
+          name="ms-probe-step1"
+          api_port=16443
+          docker run -d --name "$name" \
+            --hostname 127.0.0.1.nip.io \
+            --privileged \
+            -p "127.0.0.1:${api_port}:6443" \
+            -v "$RUNNER_TEMP/ms-cfg/10-ci-override.yaml:/etc/microshift/config.d/10-ci-override.yaml:ro" \
+            -v "$RUNNER_TEMP/ms-cfg/99-mirror.conf:/etc/containers/registries.conf.d/99-mirror.conf:ro" \
+            -v "${name}-storage:/host-container" \
+            "$MINC_IMAGE" >/dev/null
+
+          # Wait for systemd microshift and kubeconfig
+          ready_kc=false
+          for _ in $(seq 1 90); do
+            if docker exec "$name" systemctl is-active --quiet microshift 2>/dev/null \
+              && docker exec "$name" test -s /var/lib/microshift/resources/kubeadmin/127.0.0.1/kubeconfig 2>/dev/null; then
+              ready_kc=true
+              kc_path=/var/lib/microshift/resources/kubeadmin/127.0.0.1/kubeconfig
+              break
+            fi
+            if docker exec "$name" systemctl is-active --quiet microshift 2>/dev/null \
+              && docker exec "$name" test -s /var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig 2>/dev/null; then
+              ready_kc=true
+              kc_path=/var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig
+              break
+            fi
+            sleep 2
+          done
+
+          echo "=== KUBEADMIN DIRS ==="
+          docker exec "$name" ls -la /var/lib/microshift/resources/kubeadmin/ 2>&1 || true
+          echo "ready_kc=${ready_kc} kc_path=${kc_path:-NONE}"
+          if [ "$ready_kc" != true ]; then
+            docker exec "$name" journalctl -u microshift --no-pager -n 120 || true
+            exit 1
+          fi
+
+          kc="$RUNNER_TEMP/probe.kubeconfig"
+          docker exec "$name" cat "$kc_path" \
+            | sed -E "s|https://[^:]+:6443|https://127.0.0.1:${api_port}|g" > "$kc"
+          chmod 600 "$kc"
+          export KUBECONFIG="$kc"
+
+          echo "=== Q2: API TLS SAN & SERVICE CIDR ==="
+          openssl s_client -connect "127.0.0.1:${api_port}" </dev/null 2>/dev/null \
+            | openssl x509 -noout -text | grep -A3 'Subject Alternative Name' || true
+          for _ in $(seq 1 90); do
+            ready_status=$(kubectl get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+            if [ "$ready_status" = "True" ]; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl get nodes -o wide
+          echo "kubernetes_svc_ip=$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')"
+          kubectl get pods -A -o wide
+          for _ in $(seq 1 90); do
+            pods_json=$(kubectl get pods -A -o json 2>/dev/null || echo '{"items":[]}')
+            total=$(jq '.items | length' <<< "$pods_json")
+            not_ready=$(jq '[.items[] | select(.status.phase != "Running" or ([.status.containerStatuses[]?.ready] | length == 0) or ([.status.containerStatuses[]?.ready] | all | not))] | length' <<< "$pods_json")
+            if [ "$total" -gt 0 ] && [ "$not_ready" -eq 0 ]; then
+              break
+            fi
+            sleep 2
+          done
+          echo "=== Q4: FRESH SYSTEM NAMESPACES & SECRETS ==="
+          kubectl get ns -o custom-columns=NAME:.metadata.name --no-headers | sort
+          echo "--- SECRETS ---"
+          kubectl get secrets -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type
+
+          echo "=== Q1: SCC & CLUSTERROLE ==="
+          kubectl get scc
+          echo "--- ClusterRole system:openshift:scc:nonroot-v2 ---"
+          kubectl get clusterrole system:openshift:scc:nonroot-v2 -o yaml || echo "MISSING_CLUSTERROLE_NONROOT_V2"
+          echo "--- SCC nonroot-v2 ---"
+          kubectl get scc nonroot-v2 -o yaml || echo "MISSING_SCC_NONROOT_V2"
+
+          echo "=== Q3: CRI-O crictl & pod.status.containerStatuses ==="
+          docker tag docker.io/library/busybox:1.37.0-musl ghcr.io/agent-director/probe-local:local
+          docker tag docker.io/library/busybox:1.37.0-musl probe-unqualified:local
+          docker save -- ghcr.io/agent-director/probe-local:local probe-unqualified:local | docker exec -i "$name" podman load
+          echo "--- crictl images -o json (filtered) ---"
+          docker exec "$name" crictl images -o json | jq '[.images[] | select((.repoTags // [] | any(contains("probe-local") or contains("probe-unqualified") or contains("pause") or contains("coredns"))))]'
+          kubectl create ns probe-crictl
+          kubectl -n probe-crictl run probe-img \
+            --image=ghcr.io/agent-director/probe-local:local \
+            --image-pull-policy=Never \
+            --restart=Never \
+            --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"probe-img","image":"ghcr.io/agent-director/probe-local:local","imagePullPolicy":"Never","command":["sh","-c","echo OK"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+          kubectl -n probe-crictl wait --for=jsonpath='{.status.phase}'=Succeeded pod/probe-img --timeout=60s
+          echo "--- pod.status.containerStatuses ---"
+          kubectl -n probe-crictl get pod probe-img -o json | jq '.status.containerStatuses[] | {name, image, imageID}'
+          kubectl -n probe-crictl run probe-unqual \
+            --image=docker.io/library/probe-unqualified:local \
+            --image-pull-policy=Never \
+            --restart=Never \
+            --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"probe-unqual","image":"docker.io/library/probe-unqualified:local","imagePullPolicy":"Never","command":["sh","-c","echo OK"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' || true
+          kubectl -n probe-crictl wait --for=jsonpath='{.status.phase}'=Succeeded pod/probe-unqual --timeout=30s || true
+          kubectl -n probe-crictl get pod probe-unqual -o json | jq '.status.containerStatuses[] | {name, image, imageID, state}' || true
+
+          echo "=== Q5: LOCAL-PATH-PROVISIONER + HARDENED SCC + UID 101 / 10001 PVC WRITE ==="
+          PROVISIONER_IMG=$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/rancher/local-path-provisioner:v0.0.39)
+          BUSYBOX_IMG=$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.37.0-musl)
+          kubectl apply -f - <<EOF
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: local-path-storage
+            labels:
+              pod-security.kubernetes.io/enforce: privileged
+          ---
+          apiVersion: security.openshift.io/v1
+          kind: SecurityContextConstraints
+          metadata:
+            name: local-path-hostpath
+          allowPrivilegedContainer: false
+          allowPrivilegeEscalation: false
+          requiredDropCapabilities:
+            - ALL
+          allowHostNetwork: false
+          allowHostPID: false
+          allowHostIPC: false
+          allowHostPorts: false
+          allowHostDirVolumePlugin: true
+          volumes:
+            - hostPath
+            - configMap
+            - projected
+            - downwardAPI
+            - emptyDir
+            - secret
+          runAsUser:
+            type: RunAsAny
+          seLinuxContext:
+            type: MustRunAs
+          fsGroup:
+            type: RunAsAny
+          supplementalGroups:
+            type: RunAsAny
+          seccompProfiles:
+            - runtime/default
+          priority: null
+          users:
+            - system:serviceaccount:local-path-storage:local-path-provisioner-service-account
+          ---
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+            name: local-path-provisioner-service-account
+            namespace: local-path-storage
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: local-path-provisioner-role
+            namespace: local-path-storage
+          rules:
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: local-path-provisioner-role
+          rules:
+            - apiGroups: [""]
+              resources: ["nodes", "persistentvolumeclaims", "configmaps", "pods", "pods/log"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["persistentvolumes"]
+              verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+            - apiGroups: [""]
+              resources: ["events"]
+              verbs: ["create", "patch"]
+            - apiGroups: ["storage.k8s.io"]
+              resources: ["storageclasses"]
+              verbs: ["get", "list", "watch"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: local-path-provisioner-bind
+            namespace: local-path-storage
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: local-path-provisioner-role
+          subjects:
+            - kind: ServiceAccount
+              name: local-path-provisioner-service-account
+              namespace: local-path-storage
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: local-path-provisioner-bind
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: local-path-provisioner-role
+          subjects:
+            - kind: ServiceAccount
+              name: local-path-provisioner-service-account
+              namespace: local-path-storage
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: local-path-provisioner
+            namespace: local-path-storage
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: local-path-provisioner
+            template:
+              metadata:
+                labels:
+                  app: local-path-provisioner
+              spec:
+                serviceAccountName: local-path-provisioner-service-account
+                securityContext:
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: local-path-provisioner
+                    image: ${PROVISIONER_IMG}
+                    imagePullPolicy: IfNotPresent
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop: ["ALL"]
+                    command:
+                      - local-path-provisioner
+                      - --debug
+                      - start
+                      - --config
+                      - /etc/config/config.json
+                    ports:
+                      - name: health
+                        containerPort: 8080
+                        protocol: TCP
+                    startupProbe:
+                      httpGet:
+                        path: /health
+                        port: health
+                      initialDelaySeconds: 5
+                      periodSeconds: 5
+                      failureThreshold: 12
+                    livenessProbe:
+                      httpGet:
+                        path: /health
+                        port: health
+                      initialDelaySeconds: 10
+                      periodSeconds: 10
+                    readinessProbe:
+                      httpGet:
+                        path: /ready
+                        port: health
+                      initialDelaySeconds: 5
+                      periodSeconds: 5
+                    volumeMounts:
+                      - name: config-volume
+                        mountPath: /etc/config/
+                    env:
+                      - name: POD_NAMESPACE
+                        valueFrom:
+                          fieldRef:
+                            fieldPath: metadata.namespace
+                      - name: CONFIG_MOUNT_PATH
+                        value: /etc/config/
+                      - name: HEALTH_PORT
+                        value: "8080"
+                volumes:
+                  - name: config-volume
+                    configMap:
+                      name: local-path-config
+          ---
+          apiVersion: storage.k8s.io/v1
+          kind: StorageClass
+          metadata:
+            name: local-path
+            annotations:
+              storageclass.kubernetes.io/is-default-class: "true"
+          provisioner: rancher.io/local-path
+          volumeBindingMode: WaitForFirstConsumer
+          reclaimPolicy: Delete
+          ---
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: local-path-config
+            namespace: local-path-storage
+          data:
+            config.json: |-
+              {
+                "nodePathMap": [
+                  {
+                    "node": "DEFAULT_PATH_FOR_NON_LISTED_NODES",
+                    "paths": ["/opt/local-path-provisioner"]
+                  }
+                ]
+              }
+            setup: |-
+              #!/bin/sh
+              set -eu
+              mkdir -m 0777 -p "\$VOL_DIR"
+            teardown: |-
+              #!/bin/sh
+              set -eu
+              rm -rf "\$VOL_DIR"
+            helperPod.yaml: |-
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: helper-pod
+              spec:
+                serviceAccountName: local-path-provisioner-service-account
+                priorityClassName: system-node-critical
+                securityContext:
+                  seccompProfile:
+                    type: RuntimeDefault
+                tolerations:
+                  - key: node.kubernetes.io/disk-pressure
+                    operator: Exists
+                    effect: NoSchedule
+                containers:
+                  - name: helper-pod
+                    image: ${BUSYBOX_IMG}
+                    imagePullPolicy: IfNotPresent
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop: ["ALL"]
+          EOF
+
+          kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=120s
+          kubectl get storageclass
+
+          # Create probe-storage namespace with nonroot-v2 RoleBinding and test UID 101 (Spilo) + UID 10001 (RustFS)
+          kubectl create ns probe-storage
+          kubectl -n probe-storage create sa probe-apps
+          kubectl -n probe-storage create rolebinding probe-nonroot-v2 \
+            --clusterrole=system:openshift:scc:nonroot-v2 \
+            --serviceaccount=probe-storage:probe-apps
+
+          for pair in "spilo:101:103:103" "rustfs:10001:10001:10001"; do
+            IFS=: read -r label uid gid fsg <<< "$pair"
+            kubectl -n probe-storage apply -f - <<EOF
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: pvc-${label}
+          spec:
+            accessModes: ["ReadWriteOnce"]
+            resources:
+              requests:
+                storage: 64Mi
+          ---
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: write-${label}
+          spec:
+            serviceAccountName: probe-apps
+            restartPolicy: Never
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: ${uid}
+              runAsGroup: ${gid}
+              fsGroup: ${fsg}
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: writer
+                image: ghcr.io/agent-director/probe-local:local
+                imagePullPolicy: Never
+                command: ["sh", "-c", "id && echo ok-${label} > /data/test.txt && cat /data/test.txt && ls -ld /data /data/test.txt"]
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+                volumeMounts:
+                  - name: data
+                    mountPath: /data
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: pvc-${label}
+          EOF
+            if kubectl -n probe-storage wait --for=jsonpath='{.status.phase}'=Succeeded "pod/write-${label}" --timeout=90s; then
+              echo "PVC_${label}_RESULT=SUCCEEDED"
+              kubectl -n probe-storage logs "pod/write-${label}"
+            else
+              echo "PVC_${label}_RESULT=FAILED"
+              kubectl -n probe-storage describe "pod/write-${label}" || true
+              kubectl -n probe-storage get pvc "pvc-${label}" -o wide || true
+              kubectl -n local-path-storage logs deployment/local-path-provisioner --tail=40 || true
+              kubectl -n local-path-storage get pods -o wide || true
+              kubectl -n local-path-storage get events --sort-by=.lastTimestamp | tail -n 20 || true
+            fi
+          done
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f ms-probe-step1 2>/dev/null || true
+          docker volume rm -f ms-probe-step1-storage 2>/dev/null || true
