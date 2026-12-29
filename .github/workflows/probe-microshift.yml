@@ -73,8 +73,9 @@ jobs:
             # Wait for all system pods Ready
             ready=false
             for _ in $(seq 1 90); do
-              not_ready=$(KUBECONFIG="$kc" kubectl get pods -A --no-headers 2>/dev/null | awk '$2 !~ /^([0-9]+)\/\1$/ || $3 != "Running" {print}' | wc -l)
-              total=$(KUBECONFIG="$kc" kubectl get pods -A --no-headers 2>/dev/null | wc -l)
+              pods_json=$(KUBECONFIG="$kc" kubectl get pods -A -o json 2>/dev/null || echo '{"items":[]}')
+              total=$(jq '.items | length' <<< "$pods_json")
+              not_ready=$(jq '[.items[] | select(.status.phase != "Running" or ([.status.containerStatuses[]?.ready] | length == 0) or ([.status.containerStatuses[]?.ready] | all | not))] | length' <<< "$pods_json")
               if [ "$total" -gt 0 ] && [ "$not_ready" -eq 0 ]; then
                 ready=true
                 break
@@ -161,6 +162,11 @@ jobs:
         run: |
           set -euo pipefail
           docker pull "$MINC_IMAGE"
+          cat > "$RUNNER_TEMP/10-san.yaml" <<'EOF'
+          apiServer:
+            subjectAltNames:
+              - "127.0.0.1"
+          EOF
           for idx in 1 2; do
             api_port=$((6442 + idx))
             http_port=$((9079 + idx))
@@ -172,6 +178,7 @@ jobs:
               -p "127.0.0.1:${api_port}:6443" \
               -p "127.0.0.1:${http_port}:80" \
               -p "127.0.0.1:${https_port}:443" \
+              -v "$RUNNER_TEMP/10-san.yaml:/etc/microshift/config.d/10-san.yaml:ro" \
               -v "${name}-storage:/host-container" \
               "$MINC_IMAGE" >/dev/null
           done
@@ -436,45 +443,51 @@ jobs:
             sleep 2
           done
           for _ in $(seq 1 90); do
-            not_ready=$(KUBECONFIG="$RUNNER_TEMP/ms-chart.kc" kubectl get pods -A --no-headers 2>/dev/null | awk '$2 !~ /^([0-9]+)\/\1$/ || $3 != "Running" {print}' | wc -l)
-            total=$(KUBECONFIG="$RUNNER_TEMP/ms-chart.kc" kubectl get pods -A --no-headers 2>/dev/null | wc -l)
+            pods_json=$(KUBECONFIG="$RUNNER_TEMP/ms-chart.kc" kubectl get pods -A -o json 2>/dev/null || echo '{"items":[]}')
+            total=$(jq '.items | length' <<< "$pods_json")
+            not_ready=$(jq '[.items[] | select(.status.phase != "Running" or ([.status.containerStatuses[]?.ready] | length == 0) or ([.status.containerStatuses[]?.ready] | all | not))] | length' <<< "$pods_json")
             if [ "$total" -gt 0 ] && [ "$not_ready" -eq 0 ]; then
               break
             fi
             sleep 2
           done
 
-      - name: Try postgres-operator + platform chart with useOcpServingCert=true
+      - name: Try postgres-operator + platform chart + image-policy with useOcpServingCert=true
         run: |
           set -euo pipefail
           export KUBECONFIG="$RUNNER_TEMP/ms-chart.kc"
           kubectl create ns platform
 
-          echo "=== Install postgres-operator 2.0.3 ==="
+          echo "=== Install postgres-operator-rbac + postgres-operator 2.0.3 ==="
+          mise exec -- helm upgrade --install postgres-operator-rbac charts/postgres-operator-rbac \
+            --namespace platform --set watchedNamespace=platform
           mise exec -- helm repo add postgres-operator-charts https://opensource.zalando.com/postgres-operator/charts/postgres-operator
           mise exec -- helm repo update
           mise exec -- helm upgrade --install postgres-operator postgres-operator-charts/postgres-operator \
             --version 2.0.3 --namespace platform \
             -f charts/postgres-operator-values.yaml --timeout 180s || true
-          mise exec -- helm upgrade --install postgres-operator-rbac charts/postgres-operator-rbac \
-            --namespace platform --set operatorNamespace=platform --set targetNamespace=platform || true
           sleep 15
           echo "--- postgres-operator pods & events ---"
           kubectl -n platform get pods,rs -o wide || true
           kubectl -n platform get events --sort-by=.lastTimestamp | tail -n 20 || true
 
+          echo "=== Install charts/image-policy ==="
+          mise exec -- helm upgrade --install image-policy charts/image-policy \
+            --namespace image-policy --create-namespace \
+            -f charts/image-policy/ci/test-images-values.yaml \
+            -f charts/image-policy/values-kind.yaml --timeout 120s || true
+          kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding || true
+
           echo "=== Install charts/platform with global.tls.useOcpServingCert=true ==="
-          # Use placeholder backup age recipient (test-only public key) and kind profile (temporalDev)
-          AGE_PUB="age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
           mise exec -- helm upgrade --install platform charts/platform \
             --namespace platform \
             -f charts/platform/values-kind.yaml \
+            -f charts/platform/ci/test-recipient-values.yaml \
             --set global.tls.useOcpServingCert=true \
-            --set "backup.agePublicKey=${AGE_PUB}" \
             --timeout 180s || true
           sleep 30
-          echo "--- platform workloads, PVCs, Secrets, FailedCreate events ---"
-          kubectl -n platform get pods,pvc,secrets -o wide || true
+          echo "--- platform workloads, PVCs, Secrets ---"
+          kubectl -n platform get pods,rs,pvc,secrets -o wide || true
           echo "--- FailedCreate / Warning events ---"
           kubectl -n platform get events --field-selector type=Warning --sort-by=.lastTimestamp | tee -a "$GITHUB_STEP_SUMMARY" || true
 
