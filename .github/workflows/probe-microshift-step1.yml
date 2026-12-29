@@ -37,14 +37,11 @@ jobs:
             done
           '
 
-      - name: Boot MicroShift with 127.0.0.1 SAN, 10.96.0.0/12 serviceNetwork, and mirror.gcr.io
+      - name: Boot MicroShift with 10.96.0.0/12 serviceNetwork and mirror.gcr.io
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ms-cfg"
           cat > "$RUNNER_TEMP/ms-cfg/10-ci-override.yaml" <<'EOF'
-          apiServer:
-            subjectAltNames:
-              - "127.0.0.1"
           network:
             serviceNetwork:
               - "10.96.0.0/12"
@@ -73,15 +70,9 @@ jobs:
           ready_kc=false
           for _ in $(seq 1 90); do
             if docker exec "$name" systemctl is-active --quiet microshift 2>/dev/null \
-              && docker exec "$name" test -s /var/lib/microshift/resources/kubeadmin/127.0.0.1/kubeconfig 2>/dev/null; then
+              && docker exec "$name" test -s /var/lib/microshift/resources/kubeadmin/kubeconfig 2>/dev/null; then
               ready_kc=true
-              kc_path=/var/lib/microshift/resources/kubeadmin/127.0.0.1/kubeconfig
-              break
-            fi
-            if docker exec "$name" systemctl is-active --quiet microshift 2>/dev/null \
-              && docker exec "$name" test -s /var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig 2>/dev/null; then
-              ready_kc=true
-              kc_path=/var/lib/microshift/resources/kubeadmin/127.0.0.1.nip.io/kubeconfig
+              kc_path=/var/lib/microshift/resources/kubeadmin/kubeconfig
               break
             fi
             sleep 2
@@ -96,6 +87,8 @@ jobs:
           fi
 
           kc="$RUNNER_TEMP/probe.kubeconfig"
+          echo "=== ORIGINAL KUBECONFIG SERVER LINE ==="
+          docker exec "$name" grep -E 'server:|certificate-authority-data|insecure-skip-tls-verify' "$kc_path" || true
           docker exec "$name" cat "$kc_path" \
             | sed -E "s|https://[^:]+:6443|https://127.0.0.1:${api_port}|g" > "$kc"
           chmod 600 "$kc"
