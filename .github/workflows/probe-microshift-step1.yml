@@ -435,8 +435,8 @@ jobs:
                 type: RuntimeDefault
             containers:
               - name: writer
-                image: ghcr.io/agent-director/probe-local:local
-                imagePullPolicy: Never
+                image: ${BUSYBOX_IMG}
+                imagePullPolicy: IfNotPresent
                 command: ["sh", "-c", "id && echo ok-${label} > /data/test.txt && cat /data/test.txt && ls -ld /data /data/test.txt"]
                 securityContext:
                   allowPrivilegeEscalation: false
@@ -460,6 +460,7 @@ jobs:
               kubectl -n local-path-storage logs deployment/local-path-provisioner --tail=40 || true
               kubectl -n local-path-storage get pods -o wide || true
               kubectl -n local-path-storage get events --sort-by=.lastTimestamp | tail -n 20 || true
+              exit 1
             fi
           done
 
