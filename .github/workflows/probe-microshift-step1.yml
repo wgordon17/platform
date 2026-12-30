@@ -324,6 +324,8 @@ jobs:
                             fieldPath: metadata.namespace
                       - name: CONFIG_MOUNT_PATH
                         value: /etc/config/
+                      - name: SERVICE_ACCOUNT_NAME
+                        value: local-path-provisioner-service-account
                       - name: HEALTH_PORT
                         value: "8080"
                 volumes:
@@ -370,7 +372,6 @@ jobs:
               metadata:
                 name: helper-pod
               spec:
-                serviceAccountName: local-path-provisioner-service-account
                 priorityClassName: system-node-critical
                 securityContext:
                   seccompProfile:
@@ -391,6 +392,7 @@ jobs:
 
           if ! kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=120s; then
             kubectl -n local-path-storage get pods,rs -o wide || true
+            kubectl -n local-path-storage logs deployment/local-path-provisioner --previous || kubectl -n local-path-storage logs deployment/local-path-provisioner || true
             kubectl -n local-path-storage describe pods || true
             kubectl -n local-path-storage get events --sort-by=.lastTimestamp || true
             exit 1
