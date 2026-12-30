@@ -153,8 +153,8 @@ jobs:
           kubectl -n probe-crictl get pod probe-unqual -o json | jq '.status.containerStatuses[] | {name, image, imageID, state}' || true
 
           echo "=== Q5: LOCAL-PATH-PROVISIONER + HARDENED SCC + UID 101 / 10001 PVC WRITE ==="
-          PROVISIONER_IMG=$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/rancher/local-path-provisioner:v0.0.39)
-          BUSYBOX_IMG=$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.37.0-musl)
+          PROVISIONER_IMG="docker.io/rancher/local-path-provisioner:v0.0.39@sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7"
+          BUSYBOX_IMG="docker.io/library/busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d"
           kubectl apply -f - <<EOF
           apiVersion: v1
           kind: Namespace
@@ -389,7 +389,12 @@ jobs:
                         drop: ["ALL"]
           EOF
 
-          kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=120s
+          if ! kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=120s; then
+            kubectl -n local-path-storage get pods,rs -o wide || true
+            kubectl -n local-path-storage describe pods || true
+            kubectl -n local-path-storage get events --sort-by=.lastTimestamp || true
+            exit 1
+          fi
           kubectl get storageclass
 
           # Create probe-storage namespace with nonroot-v2 RoleBinding and test UID 101 (Spilo) + UID 10001 (RustFS)
