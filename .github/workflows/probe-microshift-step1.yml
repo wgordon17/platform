@@ -88,15 +88,16 @@ jobs:
 
           kc="$RUNNER_TEMP/probe.kubeconfig"
           echo "=== ORIGINAL KUBECONFIG SERVER LINE ==="
-          docker exec "$name" grep -E 'server:|certificate-authority-data|insecure-skip-tls-verify' "$kc_path" || true
+          docker exec "$name" grep -E 'server:|certificate-authority-data|insecure-skip-tls-verify|name:' "$kc_path" || true
           docker exec "$name" cat "$kc_path" \
-            | sed -E "s|https://[^:]+:6443|https://127.0.0.1:${api_port}|g" > "$kc"
+            | sed -E "s|server: https://[^:]+:6443|server: https://127.0.0.1:${api_port}\n    tls-server-name: localhost|g" > "$kc"
           chmod 600 "$kc"
           export KUBECONFIG="$kc"
 
-          echo "=== Q2: API TLS SAN & SERVICE CIDR ==="
-          openssl s_client -connect "127.0.0.1:${api_port}" </dev/null 2>/dev/null \
+          echo "=== Q2: API TLS SAN (SNI=localhost) & SERVICE CIDR ==="
+          openssl s_client -connect "127.0.0.1:${api_port}" -servername localhost </dev/null 2>/dev/null \
             | openssl x509 -noout -text | grep -A3 'Subject Alternative Name' || true
+          kubectl config view --minify -o 'jsonpath={.clusters[0].cluster.server} {.clusters[0].cluster.tls-server-name}{"\n"}'
           for _ in $(seq 1 90); do
             ready_status=$(kubectl get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
             if [ "$ready_status" = "True" ]; then
